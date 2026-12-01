@@ -1,10 +1,11 @@
 //! The Rust hooks of `Database::migrate` (`mod.rs`) for the migrations plain SQL
 //! cannot do: v9 (structural profiles -> `structural_patterns` rows), v50
-//! (promote the legacy `reranker_model_dir` setting) and v51/v52 (table rebuilds
+//! (promote the legacy `reranker_model_dir` setting), v51/v52 (table rebuilds
 //! that widen a `kind` CHECK with foreign-key enforcement off; their `.sql`
-//! files are no-ops). Each runs once, in migration order.
+//! files are no-ops) and v90 (`contexts` rebuilt with AUTOINCREMENT, same way).
+//! Each runs once, in migration order.
 
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 
 use super::{CoreError, Result};
 
@@ -272,5 +273,86 @@ pub(super) fn migrate_v51_to_v52_reranker_kind(conn: &mut Connection) -> Result<
     }
     tx.pragma_update(None, "user_version", 52i64)?;
     tx.commit()?;
+    Ok(())
+}
+
+/// schema_v90: a collection's number is never given again. SQLite reuses the highest `rowid` after a delete
+/// unless the key is `INTEGER PRIMARY KEY AUTOINCREMENT` (then `sqlite_sequence` keeps the highest number ever
+/// given), and the keyword cannot be added by ALTER — so `contexts` is rebuilt from its own stored `CREATE TABLE`
+/// text (every column added since v1 in place and order, `SELECT *` readers unchanged) with the keyword added;
+/// copying the rows sets the sequence to the highest number there. Foreign keys go off outside the transaction
+/// (as v51: `DROP TABLE` would fire the 24 CASCADE children), `legacy_alter_table` on for the rename (the
+/// triggers of other tables that update `contexts` would otherwise fail the schema check while it is missing);
+/// its own indexes and triggers are recreated from their stored text. Chosen over numbers handed out by the code
+/// (one insert path today, but every future one would have to know it) and over a high-water table (a second
+/// truth beside SQLite's own). Saved chats and runs that kept a collection since deleted or replaced under its
+/// number (the creation time no longer matches) keep it as gone: its number becomes 0, which is never given.
+pub(super) fn migrate_v89_to_v90_context_ids(conn: &mut Connection) -> Result<()> {
+    conn.pragma_update(None, "foreign_keys", false)?;
+    conn.pragma_update(None, "legacy_alter_table", true)?;
+    let result = (|| -> Result<()> {
+        let tx = conn.transaction()?;
+        let sql: String = tx.query_row("SELECT sql FROM sqlite_master WHERE type='table' AND name='contexts'", [], |r| r.get(0))?;
+        if !sql.contains("AUTOINCREMENT") {
+            let rebuilt = sql
+                .replacen("CREATE TABLE contexts", "CREATE TABLE contexts_v90", 1)
+                .replacen("INTEGER PRIMARY KEY", "INTEGER PRIMARY KEY AUTOINCREMENT", 1);
+            if !rebuilt.starts_with("CREATE TABLE contexts_v90") || !rebuilt.contains("AUTOINCREMENT") {
+                return Err(CoreError::InvalidState(format!("schema_v90: unexpected contexts table: {sql}")));
+            }
+            let own: Vec<String> = tx
+                .prepare("SELECT sql FROM sqlite_master WHERE tbl_name='contexts' AND type IN ('index','trigger') AND sql IS NOT NULL")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            tx.execute_batch(&rebuilt)?;
+            tx.execute_batch(
+                "INSERT INTO contexts_v90 SELECT * FROM contexts;
+                 DROP TABLE contexts;
+                 ALTER TABLE contexts_v90 RENAME TO contexts;",
+            )?;
+            for s in &own {
+                tx.execute_batch(s)?;
+            }
+        }
+        forget_replaced_collections(&tx)?;
+        let violations: i64 = tx.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
+        if violations != 0 {
+            return Err(CoreError::InvalidState(format!("schema_v90 rebuild left {violations} foreign-key violations")));
+        }
+        tx.pragma_update(None, "user_version", 90i64)?;
+        tx.commit()?;
+        Ok(())
+    })();
+    conn.pragma_update(None, "legacy_alter_table", false)?;
+    conn.pragma_update(None, "foreign_keys", true)?;
+    result
+}
+
+/// The kept choices (`chat_sessions`/`grid_run_meta.scope_json`, schema_v89) of this device's collections whose
+/// number names no collection with the kept creation time any more: number 0 (gone for good), so the restored
+/// choice does not need the creation time from v90 on. Unreadable JSON stays as it is.
+fn forget_replaced_collections(tx: &rusqlite::Transaction) -> Result<()> {
+    for (table, key) in [("chat_sessions", "id"), ("grid_run_meta", "run_id")] {
+        let rows: Vec<(rusqlite::types::Value, String)> = tx
+            .prepare(&format!("SELECT {key}, scope_json FROM {table} WHERE scope_json IS NOT NULL"))?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (k, json) in rows {
+            let Ok(mut list) = serde_json::from_str::<Vec<serde_json::Value>>(&json) else { continue };
+            let mut changed = false;
+            for e in list.iter_mut().filter(|e| e.get("device_id").is_none_or(|d| d.is_null())) {
+                let Some(id) = e.get("id").and_then(|v| v.as_i64()) else { continue };
+                let made: Option<i64> =
+                    tx.query_row("SELECT created_at FROM contexts WHERE id = ?1", [id], |r| r.get(0)).optional()?;
+                if id != 0 && (made.is_none() || made != e.get("created_at").and_then(|v| v.as_i64())) {
+                    e["id"] = 0.into();
+                    changed = true;
+                }
+            }
+            if changed {
+                tx.execute(&format!("UPDATE {table} SET scope_json = ?2 WHERE {key} = ?1"), params![k, serde_json::to_string(&list)?])?;
+            }
+        }
+    }
     Ok(())
 }

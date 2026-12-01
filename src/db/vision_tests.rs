@@ -81,33 +81,12 @@ fn json_predating_v62_deserializes_with_defaults() {
     assert_eq!(serde_json::from_value::<NewContext>(v).unwrap().image_llm_id, None);
 }
 
-/// A fresh connection brought to `version` exactly like `Database::migrate`
-/// would (including the Rust hooks of v9/v50/v51/v52); also used by later
-/// migration tests (`mmproj_tests.rs`).
+/// A fresh connection brought to `version` by `Database::migrate_until` (the path of
+/// opening, Rust hooks included); also used by later migration tests (`mmproj_tests.rs`).
 pub(super) fn migrate_to(version: usize) -> Connection {
     let mut conn = Connection::open_in_memory().unwrap();
     conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
-    for (i, sql) in super::MIGRATIONS[..version].iter().enumerate() {
-        let target = (i + 1) as i64;
-        if target == 51 {
-            super::migrate_v50_to_v51_embedding_kind(&mut conn).unwrap();
-            continue;
-        }
-        if target == 52 {
-            super::migrate_v51_to_v52_reranker_kind(&mut conn).unwrap();
-            continue;
-        }
-        let tx = conn.transaction().unwrap();
-        tx.execute_batch(sql).unwrap();
-        if target == 9 {
-            super::migrate_v8_to_v9_profiles(&tx).unwrap();
-        }
-        if target == 50 {
-            super::migrate_v49_to_v50_reranker(&tx).unwrap();
-        }
-        tx.pragma_update(None, "user_version", target).unwrap();
-        tx.commit().unwrap();
-    }
+    Database::migrate_until(&mut conn, version).unwrap();
     let v: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
     assert_eq!(v, version as i64);
     conn

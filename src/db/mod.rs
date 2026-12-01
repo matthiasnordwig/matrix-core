@@ -14,8 +14,8 @@
 //! `reranker_model_dir` setting) and v51/v52 (table rebuilds that widen a
 //! `kind` CHECK, which SQLite cannot ALTER; `schema_v51.sql`/`schema_v52.sql`
 //! are deliberate no-ops); v75 fills sender, date and folder of existing documents
-//! (`doc_meta.rs`). Repository methods live in the sibling files as
-//! `impl Database` blocks; all row types live in `models.rs`.
+//! (`doc_meta.rs`); v90 rebuilds `contexts` so a collection's number is never given again.
+//! Repository methods live in the sibling files as `impl Database` blocks; all row types live in `models.rs`.
 
 use std::path::Path;
 
@@ -79,7 +79,7 @@ pub(crate) mod vector_hold;
 mod migration_hooks;
 use migration_hooks::{
     migrate_v49_to_v50_reranker, migrate_v50_to_v51_embedding_kind, migrate_v51_to_v52_reranker_kind,
-    migrate_v8_to_v9_profiles,
+    migrate_v89_to_v90_context_ids, migrate_v8_to_v9_profiles,
 };
 
 /// A document scope as a set: membership per passage stays cheap however many documents it holds.
@@ -269,6 +269,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("schema_v87.sql"),
     include_str!("schema_v88.sql"),
     include_str!("schema_v89.sql"),
+    include_str!("schema_v90.sql"),
 ];
 
 /// The embedded database handle. Repository methods are implemented across the
@@ -312,8 +313,13 @@ impl Database {
     }
 
     fn migrate(conn: &mut Connection) -> Result<()> {
+        Self::migrate_until(conn, MIGRATIONS.len())
+    }
+
+    /// Runs the migrations up to version `last` (tests stop early to seed an older database).
+    pub(super) fn migrate_until(conn: &mut Connection, last: usize) -> Result<()> {
         let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        for (i, sql) in MIGRATIONS.iter().enumerate() {
+        for (i, sql) in MIGRATIONS[..last].iter().enumerate() {
             let target = (i + 1) as i64;
             if version < target {
                 // v51 rebuilds `embedding_models` to widen its `kind` CHECK for
@@ -335,6 +341,11 @@ impl Database {
                 // `foreign_key_check` guard, idempotent) for parity.
                 if target == 52 {
                     migrate_v51_to_v52_reranker_kind(conn)?;
+                    continue;
+                }
+                // v90 rebuilds `contexts` with AUTOINCREMENT (FK children: same reason as v51).
+                if target == 90 {
+                    migrate_v89_to_v90_context_ids(conn)?;
                     continue;
                 }
 
@@ -379,6 +390,8 @@ impl Database {
 mod tests;
 #[cfg(test)]
 mod tests_props;
+#[cfg(test)]
+mod context_ids_tests;
 #[cfg(test)]
 mod grid_run_info_tests;
 #[cfg(test)]
