@@ -751,3 +751,27 @@ fn eval_run_result_trace_json_roundtrip() {
     assert_eq!(results[0].trace_json, Some(trace.to_string()));
     assert_eq!(results[1].trace_json, None);
 }
+
+/// State tests (2026-12-01): a file deleted during a table run left its rows in the stored run under passage numbers
+/// SQLite gives again; loaded later, such a row showed another passage. Its rows go with it, as with a collection.
+#[test]
+fn deleting_a_document_takes_its_table_rows_out() {
+    let db = db();
+    let (_m, _p, ctx_id, doc_id) = seed(&db);
+    let chunk = db
+        .create_chunk(&NewChunk {
+            context_id: ctx_id, document_id: doc_id, chunk_index: 0, char_start: 0, char_end: 3, text: "abc".into(),
+            signature: None, is_omitted: false, metadata: "{}".into(),
+        })
+        .unwrap();
+    let row = |uid: &str, ref_id: i64| GridChatUpsert {
+        run_id: "run-doc".into(), row_uid: uid.into(), prompt_snapshot: None, row_ref_type: RowRefType::Chunk, row_ref_id: ref_id,
+        prompt: "p".into(), columns_context: None, retrieved_refs: None, response: None, status: ChatStatus::Queued, error: None,
+        row_source_text: None,
+    };
+    db.upsert_grid_chat_result(&row("mine", chunk.id)).unwrap();
+    db.upsert_grid_chat_result(&row("other", chunk.id + 1000)).unwrap();
+    assert!(db.delete_document(doc_id).unwrap());
+    let left: Vec<String> = db.list_grid_chat_results("run-doc").unwrap().into_iter().map(|r| r.row_uid).collect();
+    assert_eq!(left, vec!["other".to_string()]);
+}

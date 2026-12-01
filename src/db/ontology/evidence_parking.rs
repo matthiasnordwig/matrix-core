@@ -61,6 +61,12 @@ impl Database {
                 .optional()?
                 .map(|(c, t)| (c, text_fingerprint(t.as_deref().unwrap_or(""))));
             let (parked_evidence, parked_extracted) = self.park_document_graph(id)?;
+            // Table rows of its passages go with it, as with a deleted context (`delete_context`): a stored run kept
+            // them under passage numbers SQLite gives again — loaded later, such a row showed another passage.
+            self.conn.execute(
+                "DELETE FROM grid_chat_results WHERE row_ref_type = 'chunk' AND row_ref_id IN (SELECT id FROM chunks WHERE document_id = ?1)",
+                [id],
+            )?;
             let deleted = self.conn.execute("DELETE FROM documents WHERE id = ?1", [id])? > 0;
             let mut adopted_by = None;
             if let (Some((context_id, fingerprint)), true) = (twin_key, parked_evidence + parked_extracted > 0) {
