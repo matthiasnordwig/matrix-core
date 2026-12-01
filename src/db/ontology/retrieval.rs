@@ -12,12 +12,16 @@
 //! Both scans only read vectors written by the context's model
 //! (`vector_model_id`, schema_v67) — never a vector of another space.
 //!
+//! Withdrawn parts (evidence only parked, the document deleted: `answer_scope.rs`) are never seeds, never walked and
+//! never shown; a community with a withdrawn member is not offered.
+//!
 //! `retrieve_graph_with` and `retrieve_graph_batch` implement the same
 //! algorithm; the batch variant caches the node/community embedding scan
 //! once across all rows of a Grid run instead of re-scanning per row. Kept
 //! as two separate functions (rather than one generalized over a single vs.
 //! multi query) to avoid restructuring working, performance-sensitive code
 //! without a compiler available to verify the refactor.
+use super::answer_scope::{community_answerable, edge_answerable, node_answerable};
 use crate::db::{Database, Result};
 
 impl Database {
@@ -29,6 +33,7 @@ impl Database {
         hops: usize,
         top_k_communities: usize,
     ) -> Result<crate::db::models::GraphContext> {
+        let edge_ok = edge_answerable("e");
         let mut hit_node_ids = Vec::new();
         let mut hit_community_ids = Vec::new();
         // 1. Find top K nodes across contexts
@@ -36,7 +41,7 @@ impl Database {
             let Some(qvec) = query_by_model.get(&model_id) else { continue; };
             for cid in ctxs {
                 // Brute force cosine on ontology_nodes
-                let mut stmt = self.conn.prepare("SELECT id, vector_blob FROM ontology_nodes WHERE context_id = ?1 AND vector_blob IS NOT NULL AND vector_model_id = ?2")?;
+                let mut stmt = self.conn.prepare(&format!("SELECT n.id, n.vector_blob FROM ontology_nodes n WHERE n.context_id = ?1 AND n.vector_blob IS NOT NULL AND n.vector_model_id = ?2 AND {}", node_answerable("n")))?;
                 let iter = stmt.query_map(rusqlite::params![cid, model_id], |row| {
                     let id: i64 = row.get(0)?;
                     let blob: Vec<u8> = row.get(1)?;
@@ -62,11 +67,11 @@ impl Database {
                 // active_lens_id-join pattern as the edge traversal below;
                 // otherwise a community computed under a non-active lens
                 // would leak into retrieval.
-                let mut stmt_comm = self.conn.prepare(
+                let mut stmt_comm = self.conn.prepare(&format!(
                     "SELECT co.id, co.vector_blob FROM ontology_communities co
                      JOIN contexts c ON c.id = co.context_id
                      WHERE co.context_id = ?1 AND co.vector_blob IS NOT NULL AND co.vector_model_id = ?2
-                       AND (co.lens_id = c.active_lens_id OR co.lens_id IS NULL)")?;
+                       AND (co.lens_id = c.active_lens_id OR co.lens_id IS NULL) AND {}", community_answerable("co")))?;
                 let iter_comm = stmt_comm.query_map(rusqlite::params![cid, model_id], |row| {
                     let id: i64 = row.get(0)?;
                     let blob: Vec<u8> = row.get(1)?;
@@ -129,14 +134,14 @@ impl Database {
                 JOIN ontology_edges e ON e.source_id = t.node_id
                 JOIN contexts c ON c.id = e.context_id
                 LEFT JOIN ontology_lens_edge_verdicts v ON v.edge_id = e.id AND v.lens_id = c.active_lens_id
-                WHERE t.depth < ? AND COALESCE(v.verdict, 'valid') != 'deleted'
+                WHERE t.depth < ? AND COALESCE(v.verdict, 'valid') != 'deleted' AND {edge_ok}
                 UNION
                 SELECT e.source_id, t.depth + 1
                 FROM traverse t
                 JOIN ontology_edges e ON e.target_id = t.node_id
                 JOIN contexts c ON c.id = e.context_id
                 LEFT JOIN ontology_lens_edge_verdicts v ON v.edge_id = e.id AND v.lens_id = c.active_lens_id
-                WHERE t.depth < ? AND COALESCE(v.verdict, 'valid') != 'deleted'
+                WHERE t.depth < ? AND COALESCE(v.verdict, 'valid') != 'deleted' AND {edge_ok}
             )
             SELECT DISTINCT node_id FROM traverse;
         ", in_placeholders);
@@ -189,7 +194,7 @@ impl Database {
             JOIN contexts c ON c.id = e.context_id
             LEFT JOIN ontology_lens_edge_verdicts v ON v.edge_id = e.id AND v.lens_id = c.active_lens_id
             WHERE e.source_id IN ({exp_placeholders}) AND e.target_id IN ({exp_placeholders})
-              AND COALESCE(v.verdict, 'valid') != 'deleted'
+              AND COALESCE(v.verdict, 'valid') != 'deleted' AND {edge_ok}
         "))?;
 
         let mut double_params = Vec::with_capacity(expanded_node_ids.len() * 2);
@@ -214,13 +219,14 @@ impl Database {
         hops: usize,
         top_k_communities: usize,
     ) -> Result<Vec<crate::db::models::GraphContext>> {
+        let edge_ok = edge_answerable("e");
         // 1. Cache nodes and communities
         let mut cached_nodes: Vec<(i64, i64, Vec<f32>)> = Vec::new();
         let mut cached_communities: Vec<(i64, i64, Vec<f32>)> = Vec::new();
 
         for (model_id, ctxs) in self.contexts_by_model(context_ids)? {
             for cid in ctxs {
-                let mut stmt = self.conn.prepare("SELECT id, vector_blob FROM ontology_nodes WHERE context_id = ?1 AND vector_blob IS NOT NULL AND vector_model_id = ?2")?;
+                let mut stmt = self.conn.prepare(&format!("SELECT n.id, n.vector_blob FROM ontology_nodes n WHERE n.context_id = ?1 AND n.vector_blob IS NOT NULL AND n.vector_model_id = ?2 AND {}", node_answerable("n")))?;
                 let iter = stmt.query_map(rusqlite::params![cid, model_id], |row| {
                     let id: i64 = row.get(0)?;
                     let blob: Vec<u8> = row.get(1)?;
@@ -230,11 +236,11 @@ impl Database {
                 for i in iter.flatten() { cached_nodes.push(i); }
 
                 // Per-lens filter — same reasoning as retrieve_graph_with above.
-                let mut stmt_comm = self.conn.prepare(
+                let mut stmt_comm = self.conn.prepare(&format!(
                     "SELECT co.id, co.vector_blob FROM ontology_communities co
                      JOIN contexts c ON c.id = co.context_id
                      WHERE co.context_id = ?1 AND co.vector_blob IS NOT NULL AND co.vector_model_id = ?2
-                       AND (co.lens_id = c.active_lens_id OR co.lens_id IS NULL)")?;
+                       AND (co.lens_id = c.active_lens_id OR co.lens_id IS NULL) AND {}", community_answerable("co")))?;
                 let iter_comm = stmt_comm.query_map(rusqlite::params![cid, model_id], |row| {
                     let id: i64 = row.get(0)?;
                     let blob: Vec<u8> = row.get(1)?;
@@ -308,14 +314,14 @@ impl Database {
                     JOIN ontology_edges e ON e.source_id = t.node_id
                     JOIN contexts c ON c.id = e.context_id
                     LEFT JOIN ontology_lens_edge_verdicts v ON v.edge_id = e.id AND v.lens_id = c.active_lens_id
-                    WHERE t.depth < ? AND COALESCE(v.verdict, 'valid') != 'deleted'
+                    WHERE t.depth < ? AND COALESCE(v.verdict, 'valid') != 'deleted' AND {edge_ok}
                     UNION
                     SELECT e.source_id, t.depth + 1
                     FROM traverse t
                     JOIN ontology_edges e ON e.target_id = t.node_id
                     JOIN contexts c ON c.id = e.context_id
                     LEFT JOIN ontology_lens_edge_verdicts v ON v.edge_id = e.id AND v.lens_id = c.active_lens_id
-                    WHERE t.depth < ? AND COALESCE(v.verdict, 'valid') != 'deleted'
+                    WHERE t.depth < ? AND COALESCE(v.verdict, 'valid') != 'deleted' AND {edge_ok}
                 )
                 SELECT DISTINCT node_id FROM traverse;
             ", placeholders);
@@ -361,7 +367,7 @@ impl Database {
                 JOIN contexts c ON c.id = e.context_id
                 LEFT JOIN ontology_lens_edge_verdicts v ON v.edge_id = e.id AND v.lens_id = c.active_lens_id
                 WHERE e.source_id IN ({exp_placeholders}) AND e.target_id IN ({exp_placeholders})
-                  AND COALESCE(v.verdict, 'valid') != 'deleted'
+                  AND COALESCE(v.verdict, 'valid') != 'deleted' AND {edge_ok}
             "))?;
 
             let mut double_params = Vec::with_capacity(expanded_node_ids.len() * 2);

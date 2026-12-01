@@ -25,6 +25,7 @@ mod edges;
 mod communities;
 mod lifecycle;
 mod retrieval;
+mod answer_scope;
 mod metrics;
 mod run_log;
 mod dedup_cache;
