@@ -338,6 +338,21 @@ pub struct ChatSession {
     pub updated_at: i64,
 }
 
+/// One collection a chat or a table run searched, as it keeps it (schema_v89, `saved_scope.rs`):
+/// by device and number there, never by the virtual id alone. `device_id` `None` = this device, then
+/// `created_at` tells a later collection that reuses the number apart; `name`/`device_name` as when chosen.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedScopeEntry {
+    #[serde(default)]
+    pub device_id: Option<String>,
+    pub id: i64,
+    #[serde(default)]
+    pub created_at: Option<i64>,
+    pub name: String,
+    #[serde(default)]
+    pub device_name: Option<String>,
+}
+
 /// A single turn in a chat session (`chat_messages`). `role` is `"user"` or
 /// `"assistant"` (system prompt is rebuilt per request, never stored). The two
 /// `tool_*` columns carry the tool-loop trace of agentic assistant turns.

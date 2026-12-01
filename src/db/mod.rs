@@ -25,6 +25,7 @@ pub mod models;
 mod scored;
 
 pub mod chat_sessions;
+mod saved_scope;
 pub mod chunks;
 pub mod chunk_refs;
 pub mod chunk_kinds;
@@ -266,6 +267,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("schema_v86.sql"),
     include_str!("schema_v87.sql"),
     include_str!("schema_v88.sql"),
+    include_str!("schema_v89.sql"),
 ];
 
 /// The embedded database handle. Repository methods are implemented across the
@@ -424,3 +426,5 @@ mod local_context_migration_tests;
 mod media_migration_tests;
 #[cfg(test)]
 mod place_scene_tests;
+#[cfg(test)]
+mod saved_scope_tests;
