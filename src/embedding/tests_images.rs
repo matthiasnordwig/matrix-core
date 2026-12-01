@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 
 use super::fusion::FusionParams;
-use super::retrieval::{hybrid_fanout, rrf_fuse_weighted};
+use super::retrieval::hybrid_fanout;
 use super::tests::{context_with_vectors, model};
 use crate::db::models::*;
 use crate::Database;
@@ -134,9 +134,17 @@ fn two_list_reference(db: &Database, ctxs: &[i64], q: &HashMap<i64, Vec<f32>>, r
     for (model_id, cids) in db.contexts_by_model(ctxs).unwrap() {
         let Some(qvec) = q.get(&model_id) else { continue };
         for cid in cids {
-            let v: Vec<i64> = db.search_context(cid, qvec, n, doc_ids).unwrap().iter().map(|h| h.chunk_id).collect();
-            let t: Vec<i64> = db.keyword_search_context(cid, &kw, n, doc_ids).unwrap().into_iter().map(|(id, _)| id).collect();
-            for sc in rrf_fuse_weighted(&[(v.as_slice(), 1.0), (t.as_slice(), f.fts_weight)], f.k, n) {
+            // Both lists with the ranks ties share (`provenance::shared_ranks`), as the hybrid path fuses them.
+            let hits = db.search_context(cid, qvec, n, doc_ids).unwrap();
+            let v: Vec<i64> = hits.iter().map(|h| h.chunk_id).collect();
+            let vr = super::provenance::shared_ranks(&hits.iter().map(|h| h.score).collect::<Vec<_>>());
+            let (t, tr): (Vec<i64>, Vec<u32>) =
+                db.keyword_search_context(cid, &kw, n, doc_ids).unwrap().into_iter().map(|(id, r)| (id, r as u32)).unzip();
+            let lists = [
+                super::provenance::RankList { kind: None, ids: &v, ranks: Some(&vr), weight: 1.0 },
+                super::provenance::RankList { kind: None, ids: &t, ranks: Some(&tr), weight: f.fts_weight },
+            ];
+            for sc in super::provenance::rrf_fuse_ranked(&lists, f.k, n, |_, _| 1.0) {
                 *acc.entry(sc.chunk_id).or_insert(0.0) += sc.score;
             }
         }

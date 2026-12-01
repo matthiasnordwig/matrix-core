@@ -1,7 +1,7 @@
 //! FTS5 keyword search over `chunks(text)` (schema_v48).
 //!
 //! `keyword_search_context` returns BM25-ranked (chunk_id, 1-based rank) hits
-//! scoped to one context. The user query is escaped defensively: FTS5 has its
+//! scoped to one context; equal BM25 share a rank (`provenance::shared_ranks`). The user query is escaped defensively: FTS5 has its
 //! own query grammar (`AND`/`OR`/`NEAR`/`*`/`§`/`.`/quotes all carry meaning),
 //! so raw regulatory identifiers like "AT 4.3.2", "§ 25a KWG" or "Art. 28"
 //! would otherwise be parsed as operators or raise a syntax error. We split the
@@ -115,7 +115,7 @@ fn fts_match_scoped(
     doc_ids: Option<&[i64]>,
 ) -> Result<Vec<(i64, usize)>> {
     let mut sql = String::from(
-        "SELECT c.id \
+        "SELECT c.id, bm25(chunks_fts) \
            FROM chunks_fts \
            JOIN chunks c ON c.id = chunks_fts.rowid \
           WHERE chunks_fts MATCH ? AND c.context_id = ? AND c.is_omitted = 0",
@@ -137,12 +137,12 @@ fn fts_match_scoped(
         binds.push(list);
     }
     binds.push(&n_i64);
-    let rows = stmt.query_map(rusqlite::params_from_iter(binds), |row| row.get::<_, i64>(0))?;
-    let mut out = Vec::new();
-    for (i, id) in rows.enumerate() {
-        out.push((id?, i + 1));
-    }
-    Ok(out)
+    let rows = stmt.query_map(rusqlite::params_from_iter(binds), |row| Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)? as f32)))?;
+    let rows: Vec<(i64, f32)> = rows.collect::<std::result::Result<_, _>>()?;
+    // Equal BM25 share one rank, so a tie never depends on the order the passages were stored in.
+    let scores: Vec<f32> = rows.iter().map(|r| r.1).collect();
+    let ranks = crate::embedding::provenance::shared_ranks(&scores);
+    Ok(rows.into_iter().zip(ranks).map(|((id, _), r)| (id, r as usize)).collect())
 }
 
 /// Quote the ENTIRE query as one FTS5 phrase (terms must be adjacent/in order),

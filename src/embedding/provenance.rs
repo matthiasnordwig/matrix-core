@@ -1,8 +1,9 @@
 //! Weighted Reciprocal Rank Fusion that remembers where each hit came from,
 //! and the page-image preview rule built on it.
 //!
-//! [`rrf_fuse_traced_with`] is the fusion of the hybrid path: a chunk's score is
-//! `Σ weight · factor / (k + rank)` over the lists it appears in (`factor` per
+//! [`rrf_fuse_ranked`] is the fusion of the hybrid path: a chunk's score is
+//! `Σ weight · factor / (k + rank)` over the lists it appears in, where entries
+//! with equal scores in a list share a rank ([`shared_ranks`]) (`factor` per
 //! entry, e.g. ½ for an image hit without keyword hit, `fusion.rs`), accumulated in
 //! list order — with factor 1 bit-identical to the untraced
 //! `retrieval::rrf_fuse_weighted` (test form: `rrf_fuse_traced`) — and
@@ -56,16 +57,55 @@ pub(crate) fn rrf_fuse_traced(lists: &[(Option<ListKind>, &[i64], f32)], k: usiz
 
 /// Traced weighted RRF with a factor per entry on top of the list weight (`factor(kind, chunk_id)`,
 /// untagged lists get `None`); a factor of 1 everywhere is bit-identical to `rrf_fuse_traced`.
+/// Ranks are the 1-based places in each list; [`rrf_fuse_ranked`] takes ranks that ties share.
+#[cfg(test)]
 pub(crate) fn rrf_fuse_traced_with(
     lists: &[(Option<ListKind>, &[i64], f32)],
     k: usize,
     top_k: usize,
     factor: impl Fn(Option<ListKind>, i64) -> f32,
 ) -> Vec<ScoredChunk> {
+    let lists: Vec<RankList> =
+        lists.iter().map(|&(kind, ids, weight)| RankList { kind, ids, ranks: None, weight }).collect();
+    rrf_fuse_ranked(&lists, k, top_k, factor)
+}
+
+/// One best-first list of the fusion. `ranks` (same length as `ids`): the rank of each entry when entries with
+/// equal scores share one ([`shared_ranks`]); `None` = the 1-based place.
+pub(crate) struct RankList<'a> {
+    pub kind: Option<ListKind>,
+    pub ids: &'a [i64],
+    pub ranks: Option<&'a [u32]>,
+    pub weight: f32,
+}
+
+/// Ranks of a best-first list of `scores` where equal scores share the rank of the first of them (1, 2, 2, 4).
+/// Without it a tie was ranked by the order the passages were stored in, so the order of adding files changed
+/// the fused ranking (metamorphic rule M2, `services/src/agent_tools/search_metamorph_tests_props.rs`). Without
+/// ties the ranks are the places, so the fusion stays bit-identical.
+pub(crate) fn shared_ranks(scores: &[f32]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(scores.len());
+    for (i, s) in scores.iter().enumerate() {
+        let rank = match (i.checked_sub(1).map(|j| scores[j]), out.last()) {
+            (Some(prev), Some(&r)) if prev.to_bits() == s.to_bits() => r,
+            _ => i as u32 + 1,
+        };
+        out.push(rank);
+    }
+    out
+}
+
+/// [`rrf_fuse_traced_with`] over [`RankList`]s: an entry's share is `weight · factor / (k + rank)`.
+pub(crate) fn rrf_fuse_ranked(
+    lists: &[RankList],
+    k: usize,
+    top_k: usize,
+    factor: impl Fn(Option<ListKind>, i64) -> f32,
+) -> Vec<ScoredChunk> {
     let mut acc: HashMap<i64, ScoredChunk> = HashMap::new();
-    for (kind, list, weight) in lists {
+    for RankList { kind, ids: list, ranks, weight } in lists {
         for (i, &chunk_id) in list.iter().enumerate() {
-            let rank = i + 1; // 1-based
+            let rank = ranks.map_or(i + 1, |r| r[i] as usize); // 1-based
             let share = weight * factor(*kind, chunk_id) / (k + rank) as f32;
             let hit = acc.entry(chunk_id).or_insert_with(|| ScoredChunk::new(chunk_id, 0.0));
             hit.score += share;

@@ -22,12 +22,15 @@
 //!      patch count fits `max_patches` unless the image is degenerate thin
 //!      (one side got the single strip); `patchify` + `pad_to` give
 //!      `target` patches of `patch² * 3` values in [0, 1].
+//! (19) `shared_ranks` of a best-first score list: one rank per entry, starting at 1, never falling; equal
+//!      neighbours share a rank, otherwise the rank is the 1-based place (so without ties the fusion is
+//!      bit-identical to place ranks); `rrf_fuse_ranked` gives entries with equal scores equal shares.
 
 use proptest::prelude::*;
 
 use super::fusion::{keyword_query, FusionParams};
 use super::page_select::repair_with_page_starts;
-use super::provenance::{rrf_fuse_traced_with, ListKind};
+use super::provenance::{rrf_fuse_ranked, rrf_fuse_traced_with, shared_ranks, ListKind, RankList};
 use super::rerank::rank_merge;
 use super::retrieval::rrf_fuse_weighted;
 use super::vision_prep::{max_patches, pad_to, patchify, positions, target_size};
@@ -181,6 +184,33 @@ proptest! {
         prop_assert_eq!(patches.len(), target * p * p * 3);
         prop_assert_eq!(pos.len(), target * 2);
         prop_assert!(patches.iter().all(|v| (0.0..=1.0).contains(v)));
+    }
+
+    /// Rule (19).
+    #[test]
+    fn rule_19_shared_ranks_and_tied_shares(
+        raw in prop::collection::vec(prop::sample::select(vec![0.0f32, 0.25, 0.5, 0.75, 1.0]), 0..20),
+        k in 1usize..80,
+    ) {
+        let mut scores = raw;
+        scores.sort_by(|a, b| b.partial_cmp(a).unwrap());
+        let ranks = shared_ranks(&scores);
+        prop_assert_eq!(ranks.len(), scores.len());
+        for i in 0..ranks.len() {
+            let tie = i > 0 && scores[i - 1] == scores[i];
+            prop_assert_eq!(ranks[i], if tie { ranks[i - 1] } else { i as u32 + 1 }, "{:?} → {:?}", scores, ranks);
+        }
+        let ids: Vec<i64> = (0..scores.len() as i64).collect();
+        let fused = rrf_fuse_ranked(&[RankList { kind: Some(ListKind::Vector), ids: &ids, ranks: Some(&ranks), weight: 1.0 }], k, ids.len(), |_, _| 1.0);
+        for a in &fused {
+            for b in &fused {
+                if scores[a.chunk_id as usize] == scores[b.chunk_id as usize] {
+                    prop_assert_eq!(a.score.to_bits(), b.score.to_bits());
+                }
+            }
+        }
+        let distinct: Vec<f32> = (0..scores.len()).map(|i| -(i as f32)).collect();
+        prop_assert_eq!(shared_ranks(&distinct), (1..=scores.len() as u32).collect::<Vec<_>>());
     }
 }
 

@@ -273,3 +273,19 @@ fn phrase_search_is_exact_and_scoped() {
     assert!(scoped.contains(&hit));
     assert!(!scoped.contains(&other_doc), "out-of-scope phrase hit must NOT leak");
 }
+
+/// Equal BM25 share a rank, so which of two equal passages was stored first never decides their place in the
+/// fusion (metamorphic rule M2, `services/src/agent_tools/search_metamorph_tests_props.rs`).
+#[test]
+fn equal_bm25_share_one_rank() {
+    let db = Database::open_in_memory().unwrap();
+    let (ctx, doc) = seed_ctx(&db);
+    let a = add_chunk(&db, ctx, doc, 0, "zebra crossing rules");
+    let b = add_chunk(&db, ctx, doc, 1, "zebra crossing rules");
+    let c = add_chunk(&db, ctx, doc, 2, "zebra zebra zebra stripes");
+    let hits = db.keyword_search_context(ctx, "zebra", 10, None).unwrap();
+    let rank = |id: i64| hits.iter().find(|(h, _)| *h == id).unwrap().1;
+    assert_eq!(rank(a), rank(b), "{hits:?}");
+    assert_eq!(rank(c), 1, "the passage with zebra three times ranks first: {hits:?}");
+    assert_eq!(rank(a), 2, "the tie takes the rank of the first of it: {hits:?}");
+}

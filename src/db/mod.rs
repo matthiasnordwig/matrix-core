@@ -55,6 +55,9 @@ pub(crate) mod page_images;
 mod sheet_models;
 mod source_models;
 mod source_files;
+mod places;
+#[cfg(test)]
+mod places_tests;
 pub mod doc_meta;
 mod doc_time;
 mod doc_place;
@@ -262,6 +265,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("schema_v85.sql"),
     include_str!("schema_v86.sql"),
     include_str!("schema_v87.sql"),
+    include_str!("schema_v88.sql"),
 ];
 
 /// The embedded database handle. Repository methods are implemented across the
@@ -297,6 +301,8 @@ impl Database {
         db.drop_orphan_sheet_tables()?;
         // Parked evidence of deleted documents expires (ontology/evidence_parking.rs).
         db.purge_expired_parked_evidence()?;
+        // The same content stored twice before schema_v88 becomes one document with all its places (places.rs).
+        db.merge_duplicate_files()?;
         Ok(db)
     }
 

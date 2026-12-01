@@ -1,6 +1,7 @@
 //! CRUD for `source_roots` and `source_files` (schema_v71): the files and folders
 //! the stand-alone MCP program read into a collection, and each file's size,
-//! modification time and hash when read. The comparison with the disk and the
+//! modification time and hash when read. Since schema_v88 a document has one row per
+//! place its content was added from (`places.rs`); it is missing only when all are. The comparison with the disk and the
 //! update itself live in services (`commands/pipeline/resync*.rs`); here only rows.
 //!
 //! Nothing here deletes a document: a gone file only gets `missing_since`
@@ -34,11 +35,19 @@ fn row_to_source_file(r: &rusqlite::Row<'_>) -> rusqlite::Result<SourceFile> {
     })
 }
 
-/// SQL condition on a chunk row `c`: its document's file is not missing. The search
+/// SQL condition on a chunk row `c`: its document's file is not missing (a document with several places,
+/// schema_v88, only when all of them are). The search
 /// paths (`fts.rs`, `chunk_refs.rs::chunks_with_ref`) add it, so a gone file is left
 /// out by exclusion — no list of the present documents, no bound variables.
 pub(crate) const FILE_PRESENT_SQL: &str = "NOT EXISTS (SELECT 1 FROM source_files s \
-     WHERE s.document_id = c.document_id AND s.pending = 0 AND s.missing_since IS NOT NULL)";
+     WHERE s.document_id = c.document_id AND s.pending = 0 AND s.missing_since IS NOT NULL \
+       AND NOT EXISTS (SELECT 1 FROM source_files t \
+            WHERE t.document_id = s.document_id AND t.pending = 0 AND t.missing_since IS NULL))";
+
+/// SQL condition on a row `s` of `source_files`: no other place of its document is present (schema_v88: a
+/// document counts as missing only when every place of it is).
+const NO_PLACE_PRESENT_SQL: &str = "NOT EXISTS (SELECT 1 FROM source_files t \
+     WHERE t.document_id = s.document_id AND t.pending = 0 AND t.missing_since IS NULL)";
 
 const FILE_COLS: &str = "document_id, context_id, path, byte_size, mtime_ns, sha256, missing_since";
 
@@ -94,18 +103,14 @@ impl Database {
     /// without a folder yet gets the file's (`doc_meta.rs`).
     pub fn record_source_file(&self, f: &SourceFile, pending: bool) -> Result<()> {
         self.conn.execute(
-            "INSERT OR REPLACE INTO source_files
+            "INSERT INTO source_files
                  (document_id, context_id, path, byte_size, mtime_ns, sha256, missing_since, pending)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)
+             ON CONFLICT (document_id, path) DO UPDATE SET context_id = ?2, byte_size = ?4, mtime_ns = ?5,
+                 sha256 = ?6, missing_since = NULL, pending = ?7",
             params![f.document_id, f.context_id, f.path, f.byte_size, f.mtime_ns, f.sha256, pending],
         )?;
         self.set_folder_from_source(f.document_id, &f.path)
-    }
-
-    /// Forget `document_id`'s file (the document stays, without a file): the app removed the copy it
-    /// kept of an upload. Returns whether a row was there.
-    pub fn delete_source_file(&self, document_id: i64) -> Result<bool> {
-        Ok(self.conn.execute("DELETE FROM source_files WHERE document_id = ?1", [document_id])? > 0)
     }
 
     /// The finished source rows of `context_id` (not `pending`), by path and document.
@@ -171,13 +176,16 @@ impl Database {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// Documents of the given contexts whose file was missing at the last check:
+    /// Documents of the given contexts whose file was missing at the last check (every place of it):
     /// `(document_id, path, missing_since)`, by document.
     pub fn missing_source_documents(&self, context_ids: &[i64]) -> Result<Vec<(i64, String, i64)>> {
         let mut out = Vec::new();
         let mut stmt = self.conn.prepare(
-            "SELECT document_id, path, missing_since FROM source_files
-             WHERE context_id = ?1 AND pending = 0 AND missing_since IS NOT NULL ORDER BY document_id",
+            &format!(
+                "SELECT document_id, path, missing_since FROM source_files s
+                 WHERE context_id = ?1 AND pending = 0 AND missing_since IS NOT NULL AND {NO_PLACE_PRESENT_SQL}
+                 ORDER BY document_id"
+            ),
         )?;
         for &cid in context_ids {
             let rows = stmt.query_map([cid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
@@ -186,13 +194,14 @@ impl Database {
         Ok(out)
     }
 
-    /// Documents of `context_id` whose file was missing at the last check — what the
+    /// Documents of `context_id` whose file (every place of it) was missing at the last check — what the
     /// vector scans of retrieval skip (`db/embeddings.rs`, `embedding/retrieval.rs`,
     /// `embedding/image_list.rs`). Usually empty: one indexed query.
     pub fn missing_document_ids(&self, context_id: i64) -> Result<std::collections::HashSet<i64>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT document_id FROM source_files WHERE context_id = ?1 AND pending = 0 AND missing_since IS NOT NULL",
-        )?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT DISTINCT document_id FROM source_files s
+             WHERE context_id = ?1 AND pending = 0 AND missing_since IS NOT NULL AND {NO_PLACE_PRESENT_SQL}"
+        ))?;
         let rows = stmt.query_map([context_id], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }

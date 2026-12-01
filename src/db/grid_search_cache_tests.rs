@@ -93,7 +93,8 @@ fn the_embedding_model_raises_the_version() {
 #[test]
 fn a_missing_file_raises_the_version() {
     let db = db();
-    keeps(&db, "INSERT INTO source_files (document_id, context_id, path, byte_size, mtime_ns, sha256) VALUES (1, 1, '/a', 1, 1, 'h')");
+    // schema_v88: a place added can show a document whose other places are gone, so every insert counts.
+    raises(&db, "INSERT INTO source_files (document_id, context_id, path, byte_size, mtime_ns, sha256) VALUES (1, 1, '/a', 1, 1, 'h')");
     raises(&db, "UPDATE source_files SET missing_since = 5 WHERE document_id = 1");
     raises(&db, "UPDATE source_files SET missing_since = NULL WHERE document_id = 1");
 }

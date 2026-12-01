@@ -1,0 +1,188 @@
+//! Tests for `places.rs` and schema_v88: a document with several places is missing only when all are; places
+//! are added, listed and removed one by one; the migration keeps every row and the open folds documents stored
+//! twice (same content, one-document files) into the oldest, leaving archives with several entries alone.
+
+use rusqlite::{params, Connection};
+
+use super::Database;
+use crate::db::models::*;
+
+fn context(db: &Database) -> i64 {
+    db.create_context(&NewContext { name: "P".into(), chunking_strategy: "structural".into(), ..Default::default() })
+        .unwrap()
+        .id
+}
+
+fn document(db: &Database, ctx: i64, name: &str, text: &str) -> i64 {
+    let doc = db
+        .create_document(&NewDocument {
+            context_id: ctx,
+            name: name.into(),
+            zip_entry: None,
+            byte_size: None,
+            page_count: None,
+            content_hash: None,
+            extracted_text: Some(text.into()),
+        })
+        .unwrap()
+        .id;
+    db.create_chunk(&NewChunk {
+        context_id: ctx,
+        document_id: doc,
+        chunk_index: 0,
+        char_start: 0,
+        char_end: text.len() as i64,
+        text: text.into(),
+        signature: None,
+        is_omitted: false,
+        metadata: "{}".into(),
+    })
+    .unwrap();
+    doc
+}
+
+fn place(doc: i64, ctx: i64, path: &str, sha: &str) -> SourceFile {
+    SourceFile { document_id: doc, context_id: ctx, path: path.into(), byte_size: 5, mtime_ns: 1, sha256: sha.into(), missing_since: None }
+}
+
+fn found(db: &Database, ctx: i64, word: &str) -> usize {
+    db.keyword_search_context(ctx, word, 10, None).unwrap().len()
+}
+
+#[test]
+fn a_document_is_missing_only_when_every_place_is() {
+    let db = Database::open_in_memory().unwrap();
+    let ctx = context(&db);
+    let doc = document(&db, ctx, "Vertrag", "Kündigungsfrist drei Monate");
+    db.add_place(&place(doc, ctx, "/a/Vertrag.pdf", "h1")).unwrap();
+    db.add_place(&place(doc, ctx, "/b/Vertrag.pdf", "h1")).unwrap();
+    assert_eq!(db.documents_with_content(ctx, "h1", &[]).unwrap(), vec![doc]);
+
+    db.mark_sources_missing(ctx, &["/a/Vertrag.pdf".into()], 100).unwrap();
+    assert_eq!(found(&db, ctx, "Kündigungsfrist"), 1, "one place left, still found");
+    assert!(db.missing_document_ids(ctx).unwrap().is_empty());
+    assert!(db.missing_source_documents(&[ctx]).unwrap().is_empty());
+
+    db.mark_sources_missing(ctx, &["/b/Vertrag.pdf".into()], 200).unwrap();
+    assert_eq!(found(&db, ctx, "Kündigungsfrist"), 0, "every place gone");
+    assert!(db.missing_document_ids(ctx).unwrap().contains(&doc));
+    assert_eq!(db.missing_source_documents(&[ctx]).unwrap().len(), 2, "both gone places listed");
+
+    db.set_source_present(ctx, "/b/Vertrag.pdf", 5, 1).unwrap();
+    assert_eq!(found(&db, ctx, "Kündigungsfrist"), 1, "back at one place");
+}
+
+#[test]
+fn places_are_listed_in_order_and_removed_one_by_one() {
+    let db = Database::open_in_memory().unwrap();
+    let ctx = context(&db);
+    let doc = document(&db, ctx, "Vorlage", "Vorlage Text");
+    for p in ["/x/Vorlage.docx", "/y/Vorlage.docx", "/z/Vorlage.docx"] {
+        db.add_place(&place(doc, ctx, p, "h2")).unwrap();
+    }
+    db.add_place(&place(doc, ctx, "/y/Vorlage.docx", "h2")).unwrap(); // the same path again stays one row
+    let paths: Vec<String> = db.places_of(&[doc]).unwrap()[&doc].iter().map(|(p, _)| p.clone()).collect();
+    assert_eq!(paths, ["/x/Vorlage.docx", "/y/Vorlage.docx", "/z/Vorlage.docx"]);
+    assert_eq!(db.remove_place(ctx, doc, "/x/Vorlage.docx").unwrap(), 2);
+    assert_eq!(db.remove_place(ctx, doc, "/y/Vorlage.docx").unwrap(), 1);
+    assert!(db.document(doc).unwrap().is_some(), "removing a place never deletes the document");
+}
+
+#[test]
+fn pending_rows_count_only_for_the_job_that_wrote_them() {
+    let db = Database::open_in_memory().unwrap();
+    let ctx = context(&db);
+    let doc = document(&db, ctx, "Neu", "neu");
+    db.record_source_file(&place(doc, ctx, "/n/Neu.pdf", "h3"), true).unwrap();
+    assert!(db.documents_with_content(ctx, "h3", &[]).unwrap().is_empty());
+    assert_eq!(db.documents_with_content(ctx, "h3", &[doc]).unwrap(), vec![doc], "a job sees its own new version");
+}
+
+/// A connection migrated through v87 (same hooks as `Database::migrate`).
+fn migrate_to_87() -> Connection {
+    let mut conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+    for (i, sql) in super::MIGRATIONS[..87].iter().enumerate() {
+        let target = (i + 1) as i64;
+        if target == 51 {
+            super::migrate_v50_to_v51_embedding_kind(&mut conn).unwrap();
+            continue;
+        }
+        if target == 52 {
+            super::migrate_v51_to_v52_reranker_kind(&mut conn).unwrap();
+            continue;
+        }
+        let tx = conn.transaction().unwrap();
+        tx.execute_batch(sql).unwrap();
+        if target == 9 {
+            super::migrate_v8_to_v9_profiles(&tx).unwrap();
+        }
+        if target == 50 {
+            super::migrate_v49_to_v50_reranker(&tx).unwrap();
+        }
+        if target == 75 {
+            super::doc_meta::backfill(&tx).unwrap();
+        }
+        tx.pragma_update(None, "user_version", target).unwrap();
+        tx.commit().unwrap();
+    }
+    conn
+}
+
+fn old_doc(conn: &Connection, ctx: i64, name: &str, text: &str) -> i64 {
+    conn.execute("INSERT INTO documents (context_id, name, extracted_text) VALUES (?1, ?2, ?3)", params![ctx, name, text])
+        .unwrap();
+    let doc = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO chunks (context_id, document_id, chunk_index, char_start, char_end, text, metadata)
+         VALUES (?1, ?2, 0, 0, ?3, ?4, '{}')",
+        params![ctx, doc, text.len() as i64, text],
+    )
+    .unwrap();
+    doc
+}
+
+fn old_row(conn: &Connection, doc: i64, ctx: i64, path: &str, sha: &str, missing: Option<i64>) {
+    conn.execute(
+        "INSERT INTO source_files (document_id, context_id, path, byte_size, mtime_ns, sha256, missing_since)
+         VALUES (?1, ?2, ?3, 5, 1, ?4, ?5)",
+        params![doc, ctx, path, sha, missing],
+    )
+    .unwrap();
+}
+
+#[test]
+fn the_migration_keeps_every_row_and_the_open_folds_files_stored_twice() {
+    let conn = migrate_to_87();
+    conn.execute("INSERT INTO contexts (name, chunking_strategy) VALUES ('C', 'structural')", []).unwrap();
+    let ctx = conn.last_insert_rowid();
+    // The same contract uploaded twice (two kept copies), and a copy in a shared folder that is gone by now.
+    let first = old_doc(&conn, ctx, "Vertrag", "Kündigungsfrist drei Monate");
+    let second = old_doc(&conn, ctx, "Vertrag (1)", "Kündigungsfrist drei Monate");
+    let third = old_doc(&conn, ctx, "Vertrag Kopie", "Kündigungsfrist drei Monate");
+    old_row(&conn, first, ctx, "/data/originals/1/a/Vertrag.pdf", "same", None);
+    old_row(&conn, second, ctx, "/data/originals/1/b/Vertrag (1).pdf", "same", None);
+    old_row(&conn, third, ctx, "/share/Vertrag Kopie.pdf", "same", Some(50));
+    // The same archive twice: two entries per path, left as they are.
+    let zip = [old_doc(&conn, ctx, "a.txt", "alpha"), old_doc(&conn, ctx, "b.txt", "beta")];
+    let zip2 = [old_doc(&conn, ctx, "a.txt", "alpha"), old_doc(&conn, ctx, "b.txt", "beta")];
+    for d in zip {
+        old_row(&conn, d, ctx, "/share/x.zip", "zip", None);
+    }
+    for d in zip2 {
+        old_row(&conn, d, ctx, "/share/x2.zip", "zip", None);
+    }
+
+    let db = Database::init(conn).unwrap();
+    assert_eq!(db.schema_version().unwrap(), super::MIGRATIONS.len() as i64);
+    assert!(db.document(second).unwrap().is_none() && db.document(third).unwrap().is_none(), "folded into the first");
+    let places = &db.places_of(&[first]).unwrap()[&first];
+    assert_eq!(places.len(), 3, "{places:?}");
+    assert!(places.iter().any(|(p, gone)| p == "/share/Vertrag Kopie.pdf" && *gone), "the gone place stays marked");
+    assert_eq!(found(&db, ctx, "Kündigungsfrist"), 1, "one document, found once");
+    for d in zip.iter().chain(&zip2) {
+        assert!(db.document(*d).unwrap().is_some(), "archive entries are not paired");
+    }
+    // Opening again finds nothing more to fold.
+    assert_eq!(db.merge_duplicate_files().unwrap(), 0);
+}

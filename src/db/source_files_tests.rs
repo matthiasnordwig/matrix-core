@@ -248,8 +248,8 @@ fn a_forgotten_file_leaves_its_document_without_a_row() {
     let (a, b) = (document(&db, ctx, "a"), document(&db, ctx, "b"));
     db.record_source_file(&source(a, ctx, "/kept/a.pdf"), false).unwrap();
     db.record_source_file(&source(b, ctx, "/kept/b.pdf"), false).unwrap();
-    assert!(db.delete_source_file(a).unwrap());
-    assert!(!db.delete_source_file(a).unwrap());
+    assert_eq!(db.remove_place(ctx, a, "/kept/a.pdf").unwrap(), 0);
+    assert_eq!(db.remove_place(ctx, a, "/kept/a.pdf").unwrap(), 0);
     assert!(db.document(a).unwrap().is_some(), "the document stays");
     let left: Vec<i64> = db.source_files(ctx).unwrap().iter().map(|r| r.document_id).collect();
     assert_eq!(left, vec![b]);

@@ -13,7 +13,9 @@
 //!
 //! `retrieve_hybrid_*` additionally fuse the vector list with the FTS5/BM25 list
 //! per context via Reciprocal Rank Fusion (ranks only, never scores across
-//! spaces; keyword query and list weight per `fusion.rs`); `retrieve_with` stays the pure vector path. Every retrieve fn takes
+//! spaces; keyword query and list weight per `fusion.rs`; equal scores within a
+//! list share a rank, `provenance::shared_ranks`, so the order of adding files
+//! never decides a tie); `retrieve_with` stays the pure vector path. Every retrieve fn takes
 //! `doc_ids` (file-level scope); in the hybrid path the same filter is applied to
 //! ALL lists before fusion, otherwise out-of-scope chunks leak. A space without a question vector
 //! (its model computes on a paired device that is not in reach, services `query_vectors.rs`) is
@@ -35,7 +37,7 @@
 
 use std::collections::HashMap;
 
-use super::provenance::{rrf_fuse_traced_with, shows_page_preview, ListKind};
+use super::provenance::{rrf_fuse_ranked, shared_ranks, shows_page_preview, ListKind, RankList};
 use super::QueryEmbedder;
 use crate::db::models::ScoredChunk;
 use crate::{Database, Result};
@@ -245,13 +247,14 @@ impl Database {
             // in reach): the keyword list alone, never another space's vector.
             let Some(qvec) = query_by_model.get(&model_id) else {
                 for cid in ctxs {
-                    let fts_ranked: Vec<i64> = self
+                    let (fts_ranked, fts_ranks): (Vec<i64>, Vec<u32>) = self
                         .keyword_search_context(cid, &keyword_query, n, doc_ids)?
                         .into_iter()
-                        .map(|(id, _rank)| id)
-                        .collect();
-                    let lists = [(Some(ListKind::Keyword), fts_ranked.as_slice(), fusion.fts_weight)];
-                    for sc in rrf_fuse_traced_with(&lists, fusion.k, n, |_, _| 1.0) {
+                        .map(|(id, rank)| (id, rank as u32))
+                        .unzip();
+                    let lists =
+                        [RankList { kind: Some(ListKind::Keyword), ids: &fts_ranked, ranks: Some(&fts_ranks), weight: fusion.fts_weight }];
+                    for sc in rrf_fuse_ranked(&lists, fusion.k, n, |_, _| 1.0) {
                         let hit = acc.entry(sc.chunk_id).or_insert_with(|| ScoredChunk::new(sc.chunk_id, 0.0));
                         hit.score += sc.score;
                         hit.provenance.absorb(&sc.provenance);
@@ -267,12 +270,14 @@ impl Database {
                 // `is_omitted` leak class).
                 let vec_hits = self.search_context(cid, qvec, n, doc_ids)?;
                 let vec_ranked: Vec<i64> = vec_hits.iter().map(|h| h.chunk_id).collect();
-                // FTS list (best-first) for the same context, same file scope.
-                let fts_ranked: Vec<i64> = self
+                // Equal similarities share a rank (`provenance::shared_ranks`): a tie never follows storage order.
+                let vec_ranks = shared_ranks(&vec_hits.iter().map(|h| h.score).collect::<Vec<_>>());
+                // FTS list (best-first) for the same context, same file scope; ties share a rank there too.
+                let (fts_ranked, fts_ranks): (Vec<i64>, Vec<u32>) = self
                     .keyword_search_context(cid, &keyword_query, n, doc_ids)?
                     .into_iter()
-                    .map(|(id, _rank)| id)
-                    .collect();
+                    .map(|(id, rank)| (id, rank as u32))
+                    .unzip();
                 // Page-image list (best-first, already mapped onto chunks), only
                 // vectors of this context's model — same space as `qvec`.
                 let img_ranked = if fusion.img {
@@ -294,11 +299,11 @@ impl Database {
                 // per-context RRF scores into the global accumulator. An empty
                 // image list is left out entirely (bit-identical to before).
                 let mut lists = vec![
-                    (Some(ListKind::Vector), vec_ranked.as_slice(), 1.0),
-                    (Some(ListKind::Keyword), fts_ranked.as_slice(), kw_weight),
+                    RankList { kind: Some(ListKind::Vector), ids: &vec_ranked, ranks: Some(&vec_ranks), weight: 1.0 },
+                    RankList { kind: Some(ListKind::Keyword), ids: &fts_ranked, ranks: Some(&fts_ranks), weight: kw_weight },
                 ];
                 if !img_ids.is_empty() {
-                    lists.push((Some(ListKind::Image), img_ids.as_slice(), 1.0));
+                    lists.push(RankList { kind: Some(ListKind::Image), ids: &img_ids, ranks: None, weight: 1.0 });
                 }
                 // An image hit whose chunk the keyword search did not find counts less.
                 let keyword_ids: std::collections::HashSet<i64> = fts_ranked.iter().copied().collect();
@@ -306,7 +311,7 @@ impl Database {
                     Some(ListKind::Image) if !keyword_ids.contains(&id) => fusion.img_no_keyword,
                     _ => 1.0,
                 };
-                for sc in rrf_fuse_traced_with(&lists, fusion.k, n, factor) {
+                for sc in rrf_fuse_ranked(&lists, fusion.k, n, factor) {
                     let hit = acc.entry(sc.chunk_id).or_insert_with(|| ScoredChunk::new(sc.chunk_id, 0.0));
                     hit.score += sc.score;
                     hit.provenance.absorb(&sc.provenance);
