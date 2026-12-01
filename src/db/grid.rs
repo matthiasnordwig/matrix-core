@@ -105,6 +105,35 @@ impl Database {
             )?)
     }
 
+    /// The answer (or error) of a row the run listed at its start (`queued`, `grid_run_info::mark_queued` in the app):
+    /// written only while that row is still there. Deleting a collection takes the run's rows of its passages out
+    /// (`delete_context`); an answer arriving later must not bring such a row back — it would name a passage that is
+    /// gone, under a number SQLite gives again. False: the row was gone, nothing written.
+    pub fn store_grid_row_result(&self, r: &GridChatUpsert) -> Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE grid_chat_results SET
+                row_ref_type = ?3, row_ref_id = ?4, prompt = ?5, columns_context = ?6, retrieved_refs = ?7,
+                response = ?8, status = ?9, error = ?10, prompt_snapshot = ?11, row_source_text = ?12,
+                cell_sources = NULL, updated_at = unixepoch()
+             WHERE run_id = ?1 AND row_uid = ?2",
+            params![
+                r.run_id,
+                r.row_uid,
+                r.row_ref_type,
+                r.row_ref_id,
+                r.prompt,
+                r.columns_context,
+                r.retrieved_refs,
+                r.response,
+                r.status,
+                r.error,
+                r.prompt_snapshot,
+                r.row_source_text,
+            ],
+        )?;
+        Ok(n > 0)
+    }
+
     /// Stores where the answer cells of `(run_id, row_uid)` came from (schema_v76); the next upsert of the row clears it.
     pub fn set_grid_cell_sources(&self, run_id: &str, row_uid: &str, cell_sources: &str) -> Result<()> {
         self.conn.execute(
