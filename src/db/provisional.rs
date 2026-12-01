@@ -73,6 +73,15 @@ impl Database {
         }
     }
 
+    /// The chat provisional collection `id` is bound to (None: not bound, or not provisional).
+    pub fn provisional_chat_of(&self, id: i64) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row("SELECT provisional_chat_id FROM contexts WHERE id = ?1 AND provisional = 1", [id], |r| r.get(0))
+            .optional()?
+            .flatten())
+    }
+
     /// Bind provisional collection `id` to chat `chat_id` (a chat saved after the
     /// files were attached). Returns false when `id` is not provisional.
     pub fn bind_provisional_context(&self, id: i64, chat_id: i64) -> Result<bool> {
