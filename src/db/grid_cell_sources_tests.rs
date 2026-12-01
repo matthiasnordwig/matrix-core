@@ -49,3 +49,34 @@ fn a_late_answer_writes_only_a_row_still_listed() {
     assert!(!db.store_grid_row_result(&done).unwrap());
     assert!(db.list_grid_chat_results("r").unwrap().is_empty(), "the gone row stays gone");
 }
+
+/// State tests (2026-12-01): a file deleted during a table run left its rows in the stored run under passage numbers
+/// SQLite gives again; loaded later, such a row showed another passage. Its rows go with it, as with a collection.
+#[test]
+fn deleting_a_document_takes_its_table_rows_out() {
+    let db = Database::open_in_memory().unwrap();
+    let ctx_id = db.create_context(&NewContext { name: "c".into(), chunking_strategy: "structural".into(), ..Default::default() }).unwrap().id;
+    let doc_id = db
+        .create_document(&NewDocument {
+            context_id: ctx_id, name: "a.md".into(), zip_entry: None, byte_size: None, page_count: None, content_hash: None,
+            extracted_text: Some("abc".into()),
+        })
+        .unwrap()
+        .id;
+    let chunk = db
+        .create_chunk(&NewChunk {
+            context_id: ctx_id, document_id: doc_id, chunk_index: 0, char_start: 0, char_end: 3, text: "abc".into(),
+            signature: None, is_omitted: false, metadata: "{}".into(),
+        })
+        .unwrap();
+    let row = |uid: &str, ref_id: i64| GridChatUpsert {
+        run_id: "run-doc".into(), row_uid: uid.into(), prompt_snapshot: None, row_ref_type: RowRefType::Chunk, row_ref_id: ref_id,
+        prompt: "p".into(), columns_context: None, retrieved_refs: None, response: None, status: ChatStatus::Queued, error: None,
+        row_source_text: None,
+    };
+    db.upsert_grid_chat_result(&row("mine", chunk.id)).unwrap();
+    db.upsert_grid_chat_result(&row("other", chunk.id + 1000)).unwrap();
+    assert!(db.delete_document(doc_id).unwrap());
+    let left: Vec<String> = db.list_grid_chat_results("run-doc").unwrap().into_iter().map(|r| r.row_uid).collect();
+    assert_eq!(left, vec!["other".to_string()]);
+}
