@@ -1,7 +1,8 @@
 //! FTS5 keyword search over `chunks(text)` (schema_v48).
 //!
 //! `keyword_search_context` returns BM25-ranked (chunk_id, 1-based rank) hits
-//! scoped to one context; equal BM25 share a rank (`provenance::shared_ranks`). The user query is escaped defensively: FTS5 has its
+//! scoped to one context, scored by `matrix_bm25` (`fts_rank.rs`: `bm25()` with passage count, word rarity and mean
+//! length taken from that context only, so other collections never move its ranking); equal BM25 share a rank (`provenance::shared_ranks`). The user query is escaped defensively: FTS5 has its
 //! own query grammar (`AND`/`OR`/`NEAR`/`*`/`§`/`.`/quotes all carry meaning),
 //! so raw regulatory identifiers like "AT 4.3.2", "§ 25a KWG" or "Art. 28"
 //! would otherwise be parsed as operators or raise a syntax error. We split the
@@ -115,7 +116,7 @@ fn fts_match_scoped(
     doc_ids: Option<&[i64]>,
 ) -> Result<Vec<(i64, usize)>> {
     let mut sql = String::from(
-        "SELECT c.id, bm25(chunks_fts) \
+        "SELECT c.id, matrix_bm25(chunks_fts, c.context_id) AS score \
            FROM chunks_fts \
            JOIN chunks c ON c.id = chunks_fts.rowid \
           WHERE chunks_fts MATCH ? AND c.context_id = ? AND c.is_omitted = 0",
@@ -125,7 +126,7 @@ fn fts_match_scoped(
     if doc_ids.is_some() {
         sql.push_str(" AND c.document_id IN (SELECT value FROM json_each(?))");
     }
-    sql.push_str(" ORDER BY bm25(chunks_fts) LIMIT ?");
+    sql.push_str(" ORDER BY score LIMIT ?");
     let mut stmt = conn.prepare(&sql)?;
     let n_i64 = n as i64;
     let mut binds: Vec<&dyn rusqlite::ToSql> = Vec::new();

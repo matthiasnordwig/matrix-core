@@ -28,7 +28,7 @@ fn fts5_is_available() {
 }
 
 /// Build model -> context -> document and return (context_id, document_id).
-fn seed_ctx(db: &Database) -> (i64, i64) {
+pub(super) fn seed_ctx(db: &Database) -> (i64, i64) {
     let seq = MODEL_SEQ.fetch_add(1, Ordering::Relaxed);
     let m = db
         .create_embedding_model(&NewEmbeddingModel {
@@ -97,7 +97,7 @@ fn add_doc(db: &Database, ctx: i64, name: &str) -> i64 {
     .id
 }
 
-fn add_chunk(db: &Database, ctx: i64, doc: i64, idx: i64, text: &str) -> i64 {
+pub(super) fn add_chunk(db: &Database, ctx: i64, doc: i64, idx: i64, text: &str) -> i64 {
     db.create_chunk(&NewChunk {
         context_id: ctx,
         document_id: doc,

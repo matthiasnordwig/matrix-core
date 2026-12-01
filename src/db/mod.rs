@@ -40,6 +40,7 @@ mod paragraph_vectors;
 #[cfg(test)]
 mod paragraph_vectors_tests;
 mod fts;
+mod fts_rank;
 mod grid;
 mod grid_search_cache;
 mod structural_profiles;
@@ -297,6 +298,8 @@ impl Database {
             "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;",
         )?;
         Self::migrate(&mut conn)?;
+        // Keyword ranking per collection (`fts_rank.rs`), registered on every connection.
+        fts_rank::register(&conn)?;
         let vectors = vector_hold::VectorHold::watching(&conn);
         let db = Self { conn, secret_key: None, vectors };
         // Safety net for physical sheet tables whose registry row is gone (sheet_tables.rs).
@@ -386,6 +389,8 @@ mod grid_cell_sources_tests;
 mod grid_search_cache_tests;
 #[cfg(test)]
 mod fts_tests;
+#[cfg(test)]
+mod fts_rank_tests;
 #[cfg(test)]
 mod reranker_tests;
 #[cfg(test)]
