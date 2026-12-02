@@ -14,11 +14,16 @@ fn context(db: &Database) -> i64 {
 }
 
 fn document(db: &Database, ctx: i64, name: &str, text: &str) -> i64 {
+    entry(db, ctx, name, None, text)
+}
+
+/// A document under the title `name` read from `file` (its file or archive entry; `zip_entry`).
+fn entry(db: &Database, ctx: i64, name: &str, file: Option<&str>, text: &str) -> i64 {
     let doc = db
         .create_document(&NewDocument {
             context_id: ctx,
             name: name.into(),
-            zip_entry: None,
+            zip_entry: file.map(str::to_string),
             byte_size: None,
             page_count: None,
             content_hash: None,
@@ -157,9 +162,9 @@ fn the_migration_keeps_every_row_and_the_open_folds_files_stored_twice() {
     conn.execute("INSERT INTO contexts (name, chunking_strategy) VALUES ('C', 'structural')", []).unwrap();
     let ctx = conn.last_insert_rowid();
     // The same contract uploaded twice (two kept copies), and a copy in a shared folder that is gone by now.
-    let first = old_doc(&conn, ctx, "Vertrag", "Kündigungsfrist drei Monate");
-    let second = old_doc(&conn, ctx, "Vertrag (1)", "Kündigungsfrist drei Monate");
-    let third = old_doc(&conn, ctx, "Vertrag Kopie", "Kündigungsfrist drei Monate");
+    let first = old_doc(&conn, ctx, "Vertrag.pdf", "Kündigungsfrist drei Monate");
+    let second = old_doc(&conn, ctx, "Vertrag (1).pdf", "Kündigungsfrist drei Monate");
+    let third = old_doc(&conn, ctx, "Vertrag Kopie.pdf", "Kündigungsfrist drei Monate");
     old_row(&conn, first, ctx, "/data/originals/1/a/Vertrag.pdf", "same", None);
     old_row(&conn, second, ctx, "/data/originals/1/b/Vertrag (1).pdf", "same", None);
     old_row(&conn, third, ctx, "/share/Vertrag Kopie.pdf", "same", Some(50));
@@ -184,5 +189,45 @@ fn the_migration_keeps_every_row_and_the_open_folds_files_stored_twice() {
         assert!(db.document(*d).unwrap().is_some(), "archive entries are not paired");
     }
     // Opening again finds nothing more to fold.
+    assert_eq!(db.merge_duplicate_files().unwrap(), 0);
+}
+
+/// Regression (Abnahme 0.2.14): an archive (or a mail with attachments) gives several documents from one file; an
+/// export → import used to give each of them its own copy of that file — same content, one document per path. The
+/// next open took them for one file stored twice and deleted all entries but the first ("Waste collection" gone).
+/// Entries of one file are never folded, whatever their names; a single file stored twice still is.
+#[test]
+fn entries_of_one_archive_or_mail_with_a_copy_each_are_never_folded() {
+    let db = Database::open_in_memory().unwrap();
+    let ctx = context(&db);
+    let garden = entry(&db, ctx, "Garden care", Some("garden.docx"), "Rasen mähen im Mai");
+    let waste = entry(&db, ctx, "Waste collection", Some("waste.html"), "Biotonne dienstags");
+    db.add_place(&place(garden, ctx, "/data/originals/7/a/house-notes.zip", "zip")).unwrap();
+    db.add_place(&place(waste, ctx, "/data/originals/7/b/house-notes.zip", "zip")).unwrap();
+    // A mail and its attachments, each with its own copy of the mail; two attachments share a name.
+    let mail = entry(&db, ctx, "Angebot", Some("offer.eml"), "Anbei das Angebot");
+    let scan1 = entry(&db, ctx, "scan", Some("offer.eml › scan.pdf"), "");
+    let scan2 = entry(&db, ctx, "scan", Some("offer.eml › scan.pdf"), "");
+    for (doc, dir) in [(mail, "c"), (scan1, "d"), (scan2, "e")] {
+        db.add_place(&place(doc, ctx, &format!("/data/originals/7/{dir}/offer.eml"), "mail")).unwrap();
+    }
+    // Extensionless entries keep their name as title (no `zip_entry`): still entries of the archive.
+    let license = entry(&db, ctx, "LICENSE", None, "MIT");
+    let readme = entry(&db, ctx, "README", None, "Read me");
+    db.add_place(&place(license, ctx, "/data/originals/7/f/tool.zip", "tool")).unwrap();
+    db.add_place(&place(readme, ctx, "/data/originals/7/g/tool.zip", "tool")).unwrap();
+    // The same single file twice, under another name the second time: folded into the first.
+    let report = entry(&db, ctx, "Jahresbericht", Some("report.pdf"), "Umsatz stieg");
+    let copy = entry(&db, ctx, "Jahresbericht", Some("report copy.pdf"), "Umsatz stieg");
+    db.add_place(&place(report, ctx, "/share/report.pdf", "pdf")).unwrap();
+    db.add_place(&place(copy, ctx, "/share/old/report copy.pdf", "pdf")).unwrap();
+
+    assert_eq!(db.merge_duplicate_files().unwrap(), 1, "only the single file stored twice");
+    for d in [garden, waste, mail, scan1, scan2, license, readme, report] {
+        assert!(db.document(d).unwrap().is_some(), "document {d} kept");
+    }
+    assert!(db.document(copy).unwrap().is_none(), "the copy folded into the first");
+    assert_eq!(db.places_of(&[report]).unwrap()[&report].len(), 2);
+    assert_eq!(found(&db, ctx, "Biotonne"), 1);
     assert_eq!(db.merge_duplicate_files().unwrap(), 0);
 }

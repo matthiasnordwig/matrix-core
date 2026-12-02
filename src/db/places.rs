@@ -6,10 +6,12 @@
 //!
 //! "Same content" = same SHA-256 of the file's bytes, within one collection. Rows still `pending` (an update that
 //! has not finished) never count. [`Database::merge_duplicate_files`] folds documents stored twice before
-//! schema_v88 into the first of them at open: only files that gave exactly one document (a zip or a mail with
-//! attachments gives several from one path; pairing those entries is left out, they stay as they were). The
-//! later document's places move to the first one, then it is deleted the way the app deletes a document (graph
-//! evidence parked and adopted by the same text, repeats handed over: `delete_document_parking`).
+//! schema_v88 into the first of them at open: only documents that are their whole file — every path gave only
+//! this document and ends with its file name (`zip_entry`, else `name`). The entries of a zip or the attachments of
+//! a mail are never folded, not even when each has its own copy of the file (an import of a bundle made before the
+//! export wrote each file once: same content, different paths, entry names that may repeat or match). The later
+//! document's places move to the first one, then it is deleted the way the app deletes a document (graph evidence
+//! parked and adopted by the same text, repeats handed over: `delete_document_parking`).
 //! Tests: `places_tests.rs`.
 
 use std::collections::HashMap;
@@ -67,8 +69,8 @@ impl Database {
         Ok(out)
     }
 
-    /// Folds documents stored twice before schema_v88 (same content in one collection, each from a file that gave
-    /// one document) into the oldest; returns how many were folded. Runs at every open and finds nothing once done.
+    /// Folds documents stored twice before schema_v88 (same content in one collection, each its whole file:
+    /// [`Self::whole_file`]) into the oldest; returns how many were folded. Runs at every open and finds nothing once done.
     pub(crate) fn merge_duplicate_files(&self) -> Result<usize> {
         let groups: Vec<(i64, String, i64)> = {
             let mut stmt = self.conn.prepare(
@@ -88,8 +90,11 @@ impl Database {
         let mut keep: HashMap<(i64, String), i64> = HashMap::new();
         let mut folded = 0;
         for (context_id, sha, document_id) in groups {
+            if !self.whole_file(document_id)? {
+                continue;
+            }
             let first = *keep.entry((context_id, sha)).or_insert(document_id);
-            if first == document_id || !self.single_document_file(document_id)? {
+            if first == document_id {
                 continue;
             }
             // Places of the later document move to the first (a path both have stays once), then it goes.
@@ -103,8 +108,10 @@ impl Database {
         Ok(folded)
     }
 
-    /// Whether every path of `document_id` gave only this document (no archive with several entries).
-    fn single_document_file(&self, document_id: i64) -> Result<bool> {
+    /// Whether `document_id` is the whole file at each of its paths: no other document shares a path (an archive
+    /// with several entries) and every path ends with the document's file name — an entry of an archive or an
+    /// attachment of a mail (`<mail> › <file>`) is named apart from the file that holds it.
+    fn whole_file(&self, document_id: i64) -> Result<bool> {
         let shared: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM source_files s WHERE s.document_id = ?1
                AND EXISTS (SELECT 1 FROM source_files t
@@ -112,6 +119,13 @@ impl Database {
             [document_id],
             |r| r.get(0),
         )?;
-        Ok(shared == 0)
+        if shared > 0 {
+            return Ok(false);
+        }
+        let file: String =
+            self.conn.query_row("SELECT COALESCE(zip_entry, name) FROM documents WHERE id = ?1", [document_id], |r| r.get(0))?;
+        let mut stmt = self.conn.prepare("SELECT path FROM source_files WHERE document_id = ?1")?;
+        let paths = stmt.query_map([document_id], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(!file.trim().is_empty() && paths.iter().all(|p| std::path::Path::new(p).ends_with(&file)))
     }
 }
