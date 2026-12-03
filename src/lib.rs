@@ -9,6 +9,7 @@ pub mod inference;
 #[cfg(feature = "gguf")]
 pub mod llama_backend;
 pub mod media;
+mod pdf_guard;
 pub mod refs;
 pub mod secrets;
 pub mod text_language;

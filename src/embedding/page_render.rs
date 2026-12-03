@@ -17,6 +17,7 @@ use pdf_oxide::rendering::{render_page, RenderOptions};
 use pdf_oxide::PdfDocument;
 
 use super::page_select::{page_stats, BoxPt, PageInput, PageStats, PathInfo, PathOp};
+use crate::pdf_guard::guarded;
 use crate::{CoreError, Result};
 
 /// Resolution of the classification render.
@@ -38,11 +39,6 @@ pub struct RenderedPage {
 
 fn to_box(r: &pdf_oxide::geometry::Rect) -> BoxPt {
     BoxPt { x: r.x, y: r.y, width: r.width, height: r.height }
-}
-
-/// Run `f`, turning a panic inside pdf_oxide into `None`.
-fn guarded<T>(f: impl FnOnce() -> Option<T>) -> Option<T> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok().flatten()
 }
 
 /// Whether the system has any font for text a PDF does not embed. pdf_oxide reads
@@ -110,7 +106,7 @@ pub fn render_page_jpeg(doc: &PdfDocument, idx: usize) -> Option<RenderedPage> {
 
 /// 1-based numbers of the graphics pages of an opened PDF.
 pub fn graphics_page_numbers(doc: &PdfDocument) -> Vec<usize> {
-    let pages = doc.page_count().unwrap_or(0);
+    let pages = guarded(|| doc.page_count().ok()).unwrap_or(0);
     (0..pages).filter(|&i| measure_page(doc, i).is_some_and(|s| s.is_graphics_page())).map(|i| i + 1).collect()
 }
 

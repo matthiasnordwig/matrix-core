@@ -20,6 +20,7 @@
 //! - `max_chunk_chars` is only an emergency brake for very long unstructured
 //!   blocks.
 //!
+//! A page pdf_oxide cannot read (error or panic, `pdf_guard.rs`) has no lines; the other pages are chunked.
 //! Each line passes `text_repair::repair_mojibake` (PDFs whose character map
 //! encodes UTF-8 read as Windows-1252) before it is classified.
 //! Offsets are byte offsets into the repaired text (see `chunking/CLAUDE.md`).
@@ -37,6 +38,7 @@ use super::pdf_lines::{page_lines, Glyph};
 use super::slide_steps;
 use super::sentences::split_sentences;
 use super::text_repair::repair_mojibake;
+use crate::pdf_guard::guarded;
 use crate::db::models::{NewChunk, StructuralProfile};
 
 /// Module labels of BaFin circulars (MaRisk: "AT 4.3", "BTO 1.2", "BTR 3"): major headings like
@@ -74,7 +76,9 @@ pub fn chunk_pdf_structurally(
     document_id: i64,
     profile: Option<StructuralProfile>,
 ) -> Result<Vec<NewChunk>, String> {
-    let doc = PdfDocument::from_bytes(bytes.to_vec()).map_err(|e| e.to_string())?;
+    let doc = guarded(|| Some(PdfDocument::from_bytes(bytes.to_vec())))
+        .ok_or("the PDF library failed on this file")?
+        .map_err(|e| e.to_string())?;
     
     let (min_chunk_chars, max_chunk_chars, compiled_patterns) = if let Some(p) = profile {
         let mut comps = Vec::new();
@@ -186,17 +190,18 @@ pub fn chunk_pdf_structurally(
         }
     };
 
-    let page_count = doc.page_count().unwrap_or(0);
+    let page_count = guarded(|| doc.page_count().ok()).unwrap_or(0);
+    // A page the library cannot read (error or panic) has no characters, as before for an error.
+    let page_chars = |p: usize| guarded(|| doc.extract_chars(p).ok()).unwrap_or_default();
     let mut classified_lines = Vec::new();
     
     let mut global_char_count = 0;
     let mut global_font_size_sum = 0.0;
     for p in 0..page_count {
-        if let Ok(chars) = doc.extract_chars(p) {
-            global_char_count += chars.len();
-            for c in chars {
-                global_font_size_sum += c.font_size;
-            }
+        let chars = page_chars(p);
+        global_char_count += chars.len();
+        for c in chars {
+            global_font_size_sum += c.font_size;
         }
     }
     let baseline_font_size = if global_char_count > 0 {
@@ -206,7 +211,7 @@ pub fn chunk_pdf_structurally(
     };
     
     for page_idx in 0..page_count {
-        let chars = doc.extract_chars(page_idx).unwrap_or_default();
+        let chars = page_chars(page_idx);
         if chars.is_empty() { continue; }
 
         let glyphs: Vec<Glyph> = chars.iter().map(Glyph::from_text_char).collect();

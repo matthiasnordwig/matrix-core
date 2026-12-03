@@ -195,3 +195,13 @@ fn a_short_last_block_joins_the_chunk_before() {
     assert_eq!(cs.len(), 1);
     assert!(cs[0].text.ends_with("Kurz Zeile 00 mit genug Text, damit die Zeile breit genug wird"));
 }
+
+/// Fuzz finding (`pdf`, fingerprint c0008d159c): pdf_oxide 0.3.73 panics in `extract_chars` ("byte index is not
+/// a char boundary"). The layout chunker must not pass that panic on (it ended the ingest job): the page counts as
+/// unreadable, as for the library's own error (`pdf_guard.rs`).
+#[test]
+fn a_panic_inside_pdf_oxide_does_not_escape() {
+    let bytes = include_bytes!("testdata/pdf_oxide_char_boundary.pdf");
+    let result = std::panic::catch_unwind(|| chunk_pdf_structurally(bytes, 1, 1, None));
+    assert!(result.is_ok(), "panic escaped the layout chunker");
+}
