@@ -23,6 +23,8 @@ use rusqlite::Connection;
 
 pub mod models;
 mod scored;
+// Tables read and written, for the measuring build of the state tests (beobachten.rs).
+mod beobachten;
 
 pub mod chat_sessions;
 mod saved_scope;
