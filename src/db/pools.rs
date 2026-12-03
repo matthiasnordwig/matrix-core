@@ -1,8 +1,9 @@
 //! CRUD for `llm_endpoint_pools` + `llm_endpoint_pool_members`: named groups of
 //! `llm_endpoints` that a caller can dispatch work across (see the app-side
-//! load-balancer). `set_pool_members` is the single write path for membership
-//! and is where the "at most one local (gguf) member" invariant is enforced —
-//! only one on-device model can run at a time on a given device.
+//! load-balancer). Membership is written only by `create_pool` (together with the
+//! pool, so no reader sees it empty) and `set_pool_members`; both check the
+//! "at most one local (gguf) member" invariant in `resolve_members` — only one
+//! on-device model can run at a time on a given device.
 
 use rusqlite::{params, OptionalExtension, Row};
 
@@ -18,12 +19,17 @@ fn row_to_pool(row: &Row<'_>) -> rusqlite::Result<LlmEndpointPool> {
 }
 
 impl Database {
+    /// The pool and its members in one transaction; members the invariant rejects leave no pool.
     pub fn create_pool(&self, p: &NewLlmEndpointPool) -> Result<LlmEndpointPool> {
+        self.resolve_members(&p.members)?;
+        let tx = self.conn.unchecked_transaction()?;
         self.conn.execute(
             "INSERT INTO llm_endpoint_pools (name) VALUES (?1)",
             params![p.name],
         )?;
         let id = self.conn.last_insert_rowid();
+        self.write_members(id, &p.members)?;
+        tx.commit()?;
         Ok(self.pool(id)?.expect("row just inserted must exist"))
     }
 
@@ -85,12 +91,19 @@ impl Database {
             .collect()
     }
 
-    /// Replace a pool's full member list atomically. This is the only write
-    /// path for pool membership so the "at most one gguf member" invariant
-    /// can't be bypassed by adding members one at a time. Endpoints are
-    /// resolved and validated before any row is touched, so a rejected call
-    /// (unknown id, or >1 gguf endpoint) leaves the existing membership intact.
+    /// Replace a pool's full member list atomically. Endpoints are resolved
+    /// and validated before any row is touched, so a rejected call (unknown
+    /// id, or >1 gguf endpoint) leaves the existing membership intact.
     pub fn set_pool_members(&self, pool_id: i64, endpoint_ids: &[i64]) -> Result<Vec<LlmEndpoint>> {
+        let resolved = self.resolve_members(endpoint_ids)?;
+        let tx = self.conn.unchecked_transaction()?;
+        self.write_members(pool_id, endpoint_ids)?;
+        tx.commit()?;
+        Ok(resolved)
+    }
+
+    /// The endpoints of `endpoint_ids`, checked against the invariant (unknown id, more than one gguf endpoint).
+    fn resolve_members(&self, endpoint_ids: &[i64]) -> Result<Vec<LlmEndpoint>> {
         let mut resolved = Vec::with_capacity(endpoint_ids.len());
         for &id in endpoint_ids {
             let ep = self
@@ -98,36 +111,26 @@ impl Database {
                 .ok_or_else(|| CoreError::NotFound(format!("llm_endpoint {id}")))?;
             resolved.push(ep);
         }
-        let gguf_count = resolved.iter().filter(|e| e.provider == "gguf").count();
-        if gguf_count > 1 {
+        if resolved.iter().filter(|e| e.provider == "gguf").count() > 1 {
             return Err(CoreError::InvalidPoolMembers(
                 "a pool may contain at most one local (gguf) endpoint".into(),
             ));
         }
+        Ok(resolved)
+    }
 
-        self.begin_transaction()?;
-        let write = (|| -> Result<()> {
+    /// Replaces the member rows of `pool_id` (inside the caller's transaction; an error rolls it back on drop).
+    fn write_members(&self, pool_id: i64, endpoint_ids: &[i64]) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM llm_endpoint_pool_members WHERE pool_id = ?1",
+            params![pool_id],
+        )?;
+        for (position, id) in endpoint_ids.iter().enumerate() {
             self.conn.execute(
-                "DELETE FROM llm_endpoint_pool_members WHERE pool_id = ?1",
-                params![pool_id],
+                "INSERT INTO llm_endpoint_pool_members (pool_id, endpoint_id, position) VALUES (?1, ?2, ?3)",
+                params![pool_id, id, position as i64],
             )?;
-            for (position, id) in endpoint_ids.iter().enumerate() {
-                self.conn.execute(
-                    "INSERT INTO llm_endpoint_pool_members (pool_id, endpoint_id, position) VALUES (?1, ?2, ?3)",
-                    params![pool_id, id, position as i64],
-                )?;
-            }
-            Ok(())
-        })();
-        match write {
-            Ok(()) => {
-                self.commit_transaction()?;
-                Ok(resolved)
-            }
-            Err(e) => {
-                let _ = self.rollback_transaction();
-                Err(e)
-            }
         }
+        Ok(())
     }
 }

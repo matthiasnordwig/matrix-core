@@ -187,7 +187,7 @@ fn llm_endpoint_tools_advanced_roundtrip_and_default() {
 #[test]
 fn create_list_delete_pool_roundtrip() {
     let db = db();
-    let pool = db.create_pool(&NewLlmEndpointPool { name: "Pool A".into() }).unwrap();
+    let pool = db.create_pool(&NewLlmEndpointPool { name: "Pool A".into(), members: vec![] }).unwrap();
     assert_eq!(db.list_pools().unwrap().len(), 1);
     assert_eq!(db.pool(pool.id).unwrap().unwrap().name, "Pool A");
 
@@ -198,10 +198,35 @@ fn create_list_delete_pool_roundtrip() {
     assert!(db.pool(pool.id).unwrap().is_none());
 }
 
+// A pool is created with its members in one step: a reader in between (the app's list, a restart between two calls)
+// never sees it empty, and members the invariant rejects leave no pool behind (state tests, PC: „S2 Pool S has the
+// members []“).
+#[test]
+fn create_pool_writes_its_members_with_it() {
+    let db = db();
+    let a = seed_endpoint(&db, "a", "openai");
+    let b = seed_endpoint(&db, "b", "ollama");
+    let pool = db.create_pool(&NewLlmEndpointPool { name: "Pool".into(), members: vec![b, a] }).unwrap();
+    let members = db.list_pool_members(pool.id).unwrap();
+    assert_eq!(members.iter().map(|e| e.id).collect::<Vec<_>>(), vec![b, a]);
+}
+
+#[test]
+fn create_pool_with_rejected_members_leaves_no_pool() {
+    let db = db();
+    let gguf_a = seed_endpoint(&db, "local-a", "gguf");
+    let gguf_b = seed_endpoint(&db, "local-b", "gguf");
+    let err = db.create_pool(&NewLlmEndpointPool { name: "Pool".into(), members: vec![gguf_a, gguf_b] }).unwrap_err();
+    assert!(matches!(err, CoreError::InvalidPoolMembers(_)));
+    let err = db.create_pool(&NewLlmEndpointPool { name: "Pool".into(), members: vec![gguf_a, 9999] }).unwrap_err();
+    assert!(matches!(err, CoreError::NotFound(_)));
+    assert!(db.list_pools().unwrap().is_empty());
+}
+
 #[test]
 fn set_pool_members_rejects_two_gguf_endpoints() {
     let db = db();
-    let pool = db.create_pool(&NewLlmEndpointPool { name: "Pool".into() }).unwrap();
+    let pool = db.create_pool(&NewLlmEndpointPool { name: "Pool".into(), members: vec![] }).unwrap();
     let gguf_a = seed_endpoint(&db, "local-a", "gguf");
     let gguf_b = seed_endpoint(&db, "local-b", "gguf");
 
@@ -214,7 +239,7 @@ fn set_pool_members_rejects_two_gguf_endpoints() {
 #[test]
 fn set_pool_members_allows_one_gguf_plus_remote_endpoints() {
     let db = db();
-    let pool = db.create_pool(&NewLlmEndpointPool { name: "Pool".into() }).unwrap();
+    let pool = db.create_pool(&NewLlmEndpointPool { name: "Pool".into(), members: vec![] }).unwrap();
     let gguf = seed_endpoint(&db, "local", "gguf");
     let remote_a = seed_endpoint(&db, "remote-a", "ollama");
     let remote_b = seed_endpoint(&db, "remote-b", "openai");
@@ -227,7 +252,7 @@ fn set_pool_members_allows_one_gguf_plus_remote_endpoints() {
 #[test]
 fn set_pool_members_replaces_full_list_atomically() {
     let db = db();
-    let pool = db.create_pool(&NewLlmEndpointPool { name: "Pool".into() }).unwrap();
+    let pool = db.create_pool(&NewLlmEndpointPool { name: "Pool".into(), members: vec![] }).unwrap();
     let a = seed_endpoint(&db, "a", "ollama");
     let b = seed_endpoint(&db, "b", "ollama");
     let gguf_1 = seed_endpoint(&db, "gguf-1", "gguf");
@@ -246,7 +271,7 @@ fn set_pool_members_replaces_full_list_atomically() {
 #[test]
 fn set_pool_members_preserves_order_via_position() {
     let db = db();
-    let pool = db.create_pool(&NewLlmEndpointPool { name: "Pool".into() }).unwrap();
+    let pool = db.create_pool(&NewLlmEndpointPool { name: "Pool".into(), members: vec![] }).unwrap();
     let a = seed_endpoint(&db, "a", "ollama");
     let b = seed_endpoint(&db, "b", "ollama");
     let c = seed_endpoint(&db, "c", "ollama");
@@ -259,7 +284,7 @@ fn set_pool_members_preserves_order_via_position() {
 #[test]
 fn delete_pool_cascades_to_members() {
     let db = db();
-    let pool = db.create_pool(&NewLlmEndpointPool { name: "Pool".into() }).unwrap();
+    let pool = db.create_pool(&NewLlmEndpointPool { name: "Pool".into(), members: vec![] }).unwrap();
     let a = seed_endpoint(&db, "a", "ollama");
     db.set_pool_members(pool.id, &[a]).unwrap();
 
@@ -271,7 +296,7 @@ fn delete_pool_cascades_to_members() {
 #[test]
 fn delete_llm_endpoint_cascades_out_of_pools() {
     let db = db();
-    let pool = db.create_pool(&NewLlmEndpointPool { name: "Pool".into() }).unwrap();
+    let pool = db.create_pool(&NewLlmEndpointPool { name: "Pool".into(), members: vec![] }).unwrap();
     let a = seed_endpoint(&db, "a", "ollama");
     let b = seed_endpoint(&db, "b", "ollama");
     db.set_pool_members(pool.id, &[a, b]).unwrap();

@@ -390,6 +390,9 @@ pub struct LlmEndpointPool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewLlmEndpointPool {
     pub name: String,
+    /// Members in order, written together with the pool (`Database::create_pool`); none: an empty pool.
+    #[serde(default)]
+    pub members: Vec<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

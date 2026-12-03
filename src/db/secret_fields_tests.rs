@@ -134,7 +134,7 @@ fn writes_store_no_plaintext_and_reads_return_plaintext() {
     assert_eq!(json_field(&db.list_reranker_models().unwrap()[0].api_config, "key_ref"), RR_KEY);
 
     // Pool members are read through the same path.
-    let pool = db.create_pool(&NewLlmEndpointPool { name: "p".into() }).unwrap();
+    let pool = db.create_pool(&NewLlmEndpointPool { name: "p".into(), members: vec![] }).unwrap();
     db.set_pool_members(pool.id, &[e]).unwrap();
     assert_eq!(db.list_pool_members(pool.id).unwrap()[0].api_key_ref.as_deref(), Some(LLM_KEY));
 
