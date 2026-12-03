@@ -221,3 +221,20 @@ fn v83_applies_on_an_existing_v82_database() {
     assert_eq!(db.grid_run_settings_key("run-v82").unwrap(), None);
     assert!(db.grid_run_exists("run-v82").unwrap());
 }
+
+#[test]
+fn runs_of_the_same_second_list_the_later_started_first() {
+    // `updated_at` counts whole seconds: a run started right after another one finished shares its second. Tables
+    // reopens the newest run a restart cut off (app `useGridHistory.ts` `resumes`, only for the first listed) —
+    // with the earlier one first it started empty, without „Retry failed“ (state tests DK11, under load).
+    let db = db();
+    add_row(&db, "1796326288060", "p");
+    add_row(&db, "1796326289193", "p");
+    db.conn.execute("UPDATE grid_chat_results SET updated_at = 1796326289", []).unwrap();
+    let runs: Vec<String> = db.list_grid_runs().unwrap().into_iter().map(|r| r.run_id).collect();
+    assert_eq!(runs, ["1796326289193", "1796326288060"]);
+    // A later answer of the earlier run makes it the newest again.
+    db.conn.execute("UPDATE grid_chat_results SET updated_at = 1796326290 WHERE run_id = '1796326288060'", []).unwrap();
+    let runs: Vec<String> = db.list_grid_runs().unwrap().into_iter().map(|r| r.run_id).collect();
+    assert_eq!(runs, ["1796326288060", "1796326289193"]);
+}

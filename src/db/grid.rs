@@ -171,16 +171,17 @@ impl Database {
         )?)
     }
 
-    /// History entries, newest first, each with the start settings from
+    /// History entries, newest first (last change; `updated_at` counts whole seconds, so within one second the run
+    /// whose rows came in later), each with the start settings from
     /// `grid_run_meta` (all `None` for runs without meta or from before v66).
     pub fn list_grid_runs(&self) -> Result<Vec<GridRun>> {
         let mut stmt = self.conn.prepare(
             "SELECT r.run_id, r.prompt, r.updated_at, m.llm_endpoint_id, m.pool_id, m.model_label,
                     m.tool_call_budget, m.template_name, m.context_mode
-             FROM (SELECT run_id, MIN(prompt) AS prompt, MAX(updated_at) AS updated_at
+             FROM (SELECT run_id, MIN(prompt) AS prompt, MAX(updated_at) AS updated_at, MAX(rowid) AS started
                    FROM grid_chat_results GROUP BY run_id) r
              LEFT JOIN grid_run_meta m ON m.run_id = r.run_id
-             ORDER BY r.updated_at DESC",
+             ORDER BY r.updated_at DESC, r.started DESC",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(GridRun {
