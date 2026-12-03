@@ -205,3 +205,57 @@ fn a_panic_inside_pdf_oxide_does_not_escape() {
     let result = std::panic::catch_unwind(|| chunk_pdf_structurally(bytes, 1, 1, None));
     assert!(result.is_ok(), "panic escaped the layout chunker");
 }
+
+/// Fuzz finding 689d53c083 (a PDF embedded in doc/xls/ppt/pptx): line positions far outside the page saturate at the
+/// i32 range of `across`, and the line gap of two such lines overflowed ("attempt to subtract with overflow").
+#[test]
+fn lines_at_absurd_positions_do_not_overflow_the_line_gap() {
+    let cs = chunks(&[vec![run("Oben weit draussen", 72.0, 1.0e9, false, 11.0), run("Unten weit draussen", 72.0, -1.0e9, false, 11.0)]]);
+    let text: String = cs.iter().map(|c| c.text.as_str()).collect();
+    assert!(text.contains("Oben weit draussen") && text.contains("Unten weit draussen"), "{text:?}");
+}
+
+/// A 1-page PDF whose page tree promises `count` pages, padded with `extra` small objects so that a whole-file
+/// scan for a missing page has work to do (written by hand: the builder always writes the true count).
+fn one_page_promising(count: usize, extra: usize) -> Vec<u8> {
+    let content = "BT /F1 11 Tf 72 700 Td (Einzig echter Inhalt mit genug Text fuer eine Zeile) Tj ET";
+    let mut objs = vec![
+        "<</Type /Catalog /Pages 2 0 R>>".to_string(),
+        format!("<</Type /Pages /Kids [3 0 R] /Count {count}>>"),
+        "<</Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources <</Font <</F1 5 0 R>>>>>>".to_string(),
+        format!("<</Length {}>>\nstream\n{content}\nendstream", content.len()),
+        "<</Type /Font /Subtype /Type1 /BaseFont /Helvetica>>".to_string(),
+    ];
+    objs.extend((0..extra).map(|i| format!("<</Filler {i}>>")));
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offsets {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<</Size {} /Root 1 0 R>>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+    out
+}
+
+/// Fuzz findings 3fac6ea441 and others (a 735 KB PDF of 1 page with `/Count` 4–7, 2–7 s in the layout chunker):
+/// every page pdf_oxide cannot find costs a scan of the whole file, so a `/Count` above the real pages made the work
+/// grow with count × file size (pdf_oxide only refuses a count above the number of objects). Here 1 real page,
+/// 20 000 objects and as many promised pages: the chunker must stop after the run of missing pages (it took about a
+/// minute before) and still give the real page.
+#[test]
+fn a_page_count_far_above_the_real_pages_does_not_scan_once_per_missing_page() {
+    let bytes = one_page_promising(20_000, 20_000);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(chunk_pdf_structurally(&bytes, 1, 2, None)));
+    let cs = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("still reading missing pages after 20 s").unwrap();
+    assert!(cs.iter().any(|c| c.text.contains("Einzig echter Inhalt")), "the real page is lost: {cs:?}");
+    for c in &cs {
+        let m: serde_json::Value = serde_json::from_str(&c.metadata).unwrap();
+        assert_eq!(m["page"], 1, "only the real page");
+    }
+}

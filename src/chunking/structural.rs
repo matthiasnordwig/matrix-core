@@ -20,7 +20,9 @@
 //! - `max_chunk_chars` is only an emergency brake for very long unstructured
 //!   blocks.
 //!
-//! A page pdf_oxide cannot read (error or panic, `pdf_guard.rs`) has no lines; the other pages are chunked.
+//! A page pdf_oxide cannot read (error or panic, `pdf_guard.rs`) has no lines; the other pages are chunked. Two
+//! pages in a row that pdf_oxide cannot find end the reading (a `/Count` above the real pages costs a whole-file
+//! scan per missing page otherwise). Each page is read once.
 //! Each line passes `text_repair::repair_mojibake` (PDFs whose character map
 //! encodes UTF-8 read as Windows-1252) before it is classified.
 //! Offsets are byte offsets into the repaired text (see `chunking/CLAUDE.md`).
@@ -48,6 +50,10 @@ const MODULE_LABELS: [&str; 4] = ["at", "bt", "bto", "btr"];
 /// Largest chunk (characters) without a structural profile; also the size scanned pages are
 /// cut to (services OCR chunks).
 pub const DEFAULT_MAX_CHUNK_CHARS: usize = 1500;
+
+/// Missing pages in a row (pdf_oxide finds no page object for the index) that end the reading: the page tree
+/// promised more pages than the file has (see the page loop).
+const MISSING_PAGES_END: usize = 2;
 
 #[derive(Debug, Clone)]
 struct CompiledPattern {
@@ -190,28 +196,33 @@ pub fn chunk_pdf_structurally(
         }
     };
 
-    let page_count = guarded(|| doc.page_count().ok()).unwrap_or(0);
-    // A page the library cannot read (error or panic) has no characters, as before for an error.
-    let page_chars = |p: usize| guarded(|| doc.extract_chars(p).ok()).unwrap_or_default();
+    let mut page_count = guarded(|| doc.page_count().ok()).unwrap_or(0);
     let mut classified_lines = Vec::new();
-    
+
     let mut global_char_count = 0;
     let mut global_font_size_sum = 0.0;
-    for p in 0..page_count {
-        let chars = page_chars(p);
-        global_char_count += chars.len();
-        for c in chars {
-            global_font_size_sum += c.font_size;
-        }
-    }
-    let baseline_font_size = if global_char_count > 0 {
-        global_font_size_sum / (global_char_count as f32)
-    } else {
-        12.0
-    };
-    
+    let mut missing_in_a_row = 0;
+    // One pass, each page read once (the baseline size is only needed after it).
     for page_idx in 0..page_count {
-        let chars = page_chars(page_idx);
+        // A page the library cannot find costs a scan of the whole file (pdf_oxide's fallback for a broken page
+        // tree, not cached). A `/Count` above the real pages (fuzz finding: 1 page, `/Count` 4–7, 2–7 s for 735 KB)
+        // would make that once per missing page, growing with count × file size; a run of missing pages ends the
+        // tree, so reading stops there. A single missing page in between is skipped as before.
+        if guarded(|| doc.get_page(page_idx).ok()).is_none() {
+            missing_in_a_row += 1;
+            if missing_in_a_row == MISSING_PAGES_END {
+                page_count = page_idx + 1 - missing_in_a_row;
+                break;
+            }
+            continue;
+        }
+        missing_in_a_row = 0;
+        // A page the library cannot read (error or panic) has no characters, as before for an error.
+        let chars = guarded(|| doc.extract_chars(page_idx).ok()).unwrap_or_default();
+        global_char_count += chars.len();
+        for c in &chars {
+            global_font_size_sum += c.font_size; // char by char, as before: the same baseline to the last bit
+        }
         if chars.is_empty() { continue; }
 
         let glyphs: Vec<Glyph> = chars.iter().map(Glyph::from_text_char).collect();
@@ -285,6 +296,12 @@ pub fn chunk_pdf_structurally(
         }
     }
     
+    let baseline_font_size = if global_char_count > 0 {
+        global_font_size_sum / (global_char_count as f32)
+    } else {
+        12.0
+    };
+
     // Build-up pages of a slide (`slide_steps.rs`): only the kept page's lines stay; its first line
     // records the run's first page before its own (`pages.rs`), so the unit names its page range.
     let mut page_texts = vec![String::new(); page_count];
@@ -315,7 +332,8 @@ pub fn chunk_pdf_structurally(
         let first_of_page = prev_line.is_none_or(|(page, _, _)| page != line.page_idx);
         let is_new_paragraph = match prev_line {
             Some((page, quarter, across)) if page == line.page_idx && quarter == line.quarter => {
-                (line.across - across).abs() as f32 / 10.0 > line.max_font_size * 1.5
+                // abs_diff: `across` saturates at the i32 range for absurd coordinates (fuzz finding 689d53c083)
+                line.across.abs_diff(across) as f32 / 10.0 > line.max_font_size * 1.5
             }
             // Start of document, a new page or a change of text direction is always a potential new paragraph.
             _ => true,
