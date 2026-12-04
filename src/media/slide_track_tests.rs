@@ -112,3 +112,13 @@ fn a_scene_held_again_after_a_shake_is_one_unit() {
     let got = run(vec![seen(0, &scene(320, 180, 4, 0), 0), seen(1, &scene(320, 180, 4, 10), 1)]);
     assert_eq!(got.iter().map(|u| (u.0, u.1, u.4)).collect::<Vec<_>>(), vec![(0, 2000, 2)]);
 }
+
+/// A large bright picture averaged down to few cells (a 4K frame to the 16 × 16 of the slide hash): the sum of
+/// one cell no longer fits 32 bits, the grey value must still be the picture's.
+#[test]
+fn a_large_bright_picture_keeps_its_brightness_when_averaged_down() {
+    let (w, h) = (3840u32, 2160u32);
+    let rgb = vec![250u8; (w * h * 3) as usize];
+    let g = crate::media::Picture::new(w, h, &rgb).unwrap().luma_area(16, 16);
+    assert!(g.px.iter().all(|v| (v - 250.0).abs() < 0.01), "{:?}", &g.px[..4]);
+}

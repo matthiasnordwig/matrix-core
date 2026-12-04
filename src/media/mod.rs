@@ -50,14 +50,15 @@ impl<'a> Picture<'a> {
             let (y0, y1) = span(oy, oh, self.height);
             for ox in 0..ow {
                 let (x0, x1) = span(ox, ow, self.width);
-                let mut sum = 0u32;
+                // 64 bits: one cell of a large picture (from about 130 × 130 pixels) overflows 32.
+                let mut sum = 0u64;
                 for y in y0..y1 {
                     let row = &self.rgb[(y as usize * self.width as usize + x0 as usize) * 3..(y as usize * self.width as usize + x1 as usize) * 3];
                     for c in row.chunks_exact(3) {
-                        sum += 299 * u32::from(c[0]) + 587 * u32::from(c[1]) + 114 * u32::from(c[2]);
+                        sum += u64::from(299 * u32::from(c[0]) + 587 * u32::from(c[1]) + 114 * u32::from(c[2]));
                     }
                 }
-                px.push(sum as f32 / (1000.0 * ((y1 - y0) * (x1 - x0)) as f32));
+                px.push((sum as f64 / (1000.0 * f64::from((y1 - y0) * (x1 - x0)))) as f32);
             }
         }
         Gray { width: ow, height: oh, px }
