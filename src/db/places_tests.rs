@@ -231,3 +231,24 @@ fn entries_of_one_archive_or_mail_with_a_copy_each_are_never_folded() {
     assert_eq!(found(&db, ctx, "Biotonne"), 1);
     assert_eq!(db.merge_duplicate_files().unwrap(), 0);
 }
+
+/// Regression: a scan stored without text by an older version and added again later, once it could be read, were
+/// folded into the older one — the open kept the empty document and deleted the only one with passages.
+/// The fold keeps the document with the most passages (the oldest among equals).
+#[test]
+fn the_fold_keeps_the_document_that_has_the_passages() {
+    let conn = migrate_to_87();
+    conn.execute("INSERT INTO contexts (name, chunking_strategy) VALUES ('C', 'structural')", []).unwrap();
+    let ctx = conn.last_insert_rowid();
+    conn.execute("INSERT INTO documents (context_id, name, extracted_text) VALUES (?1, 'Scan.pdf', '')", [ctx]).unwrap();
+    let empty = conn.last_insert_rowid();
+    let read = old_doc(&conn, ctx, "Scan.pdf", "Mietvertrag Kaution zwei Monatsmieten");
+    old_row(&conn, empty, ctx, "/data/originals/1/a/Scan.pdf", "scan", None);
+    old_row(&conn, read, ctx, "/data/originals/1/b/Scan.pdf", "scan", None);
+
+    let db = Database::init(conn).unwrap();
+    assert_eq!(found(&db, ctx, "Kaution"), 1, "the passages of the readable copy are still there");
+    assert!(db.document(read).unwrap().is_some() && db.document(empty).unwrap().is_none());
+    assert_eq!(db.places_of(&[read]).unwrap()[&read].len(), 2, "both places on the kept document");
+    assert_eq!(db.merge_duplicate_files().unwrap(), 0);
+}

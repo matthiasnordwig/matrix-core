@@ -6,11 +6,11 @@
 //!
 //! "Same content" = same SHA-256 of the file's bytes, within one collection. Rows still `pending` (an update that
 //! has not finished) never count. [`Database::merge_duplicate_files`] folds documents stored twice before
-//! schema_v88 into the first of them at open: only documents that are their whole file — every path gave only
+//! schema_v88 into one of them at open (the one with the most passages, the oldest among equals): only documents that are their whole file — every path gave only
 //! this document and ends with its file name (`zip_entry`, else `name`). The entries of a zip or the attachments of
 //! a mail are never folded, not even when each has its own copy of the file (an import of a bundle made before the
-//! export wrote each file once: same content, different paths, entry names that may repeat or match). The later
-//! document's places move to the first one, then it is deleted the way the app deletes a document (graph evidence
+//! export wrote each file once: same content, different paths, entry names that may repeat or match). The other
+//! documents' places move to the kept one, then they are deleted the way the app deletes a document (graph evidence
 //! parked and adopted by the same text, repeats handed over: `delete_document_parking`).
 //! Tests: `places_tests.rs`.
 
@@ -70,7 +70,7 @@ impl Database {
     }
 
     /// Folds documents stored twice before schema_v88 (same content in one collection, each its whole file:
-    /// [`Self::whole_file`]) into the oldest; returns how many were folded. Runs at every open and finds nothing once done.
+    /// [`Self::whole_file`]) into the one with the most passages (the oldest among equals); returns how many were folded. Runs at every open and finds nothing once done.
     pub(crate) fn merge_duplicate_files(&self) -> Result<usize> {
         let groups: Vec<(i64, String, i64)> = {
             let mut stmt = self.conn.prepare(
@@ -87,23 +87,41 @@ impl Database {
             let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
-        let mut keep: HashMap<(i64, String), i64> = HashMap::new();
-        let mut folded = 0;
+        // Whole-file documents per content, oldest first.
+        let mut same: Vec<((i64, String), Vec<i64>)> = Vec::new();
         for (context_id, sha, document_id) in groups {
             if !self.whole_file(document_id)? {
                 continue;
             }
-            let first = *keep.entry((context_id, sha)).or_insert(document_id);
-            if first == document_id {
-                continue;
+            match same.last_mut() {
+                Some((key, docs)) if key.0 == context_id && key.1 == sha => docs.push(document_id),
+                _ => same.push(((context_id, sha), vec![document_id])),
             }
-            // Places of the later document move to the first (a path both have stays once), then it goes.
-            self.conn.execute(
-                "UPDATE OR IGNORE source_files SET document_id = ?1 WHERE document_id = ?2",
-                params![first, document_id],
-            )?;
-            self.delete_document_parking(document_id)?;
-            folded += 1;
+        }
+        let mut folded = 0;
+        for (_, docs) in same {
+            // Kept: the document with the most passages (a copy an older version could not read stays empty),
+            // the oldest among equals.
+            let mut keep = docs[0];
+            let mut most = -1i64;
+            for &d in &docs {
+                let n: i64 = self.conn.query_row("SELECT COUNT(*) FROM chunks WHERE document_id = ?1", [d], |r| r.get(0))?;
+                if n > most {
+                    (keep, most) = (d, n);
+                }
+            }
+            for document_id in docs.into_iter().filter(|d| *d != keep) {
+                // Its places move to the kept document (a path both have stays once), then it goes: both or neither.
+                self.in_savepoint("fold_duplicate", || -> Result<()> {
+                    self.conn.execute(
+                        "UPDATE OR IGNORE source_files SET document_id = ?1 WHERE document_id = ?2",
+                        params![keep, document_id],
+                    )?;
+                    self.delete_document_parking(document_id)?;
+                    Ok(())
+                })?;
+                folded += 1;
+            }
         }
         Ok(folded)
     }
