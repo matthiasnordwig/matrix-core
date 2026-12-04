@@ -65,4 +65,6 @@ mod scan_noise_tests;
 #[cfg(test)]
 mod tests_props;
 #[cfg(test)]
+mod tests_props_sentences;
+#[cfg(test)]
 mod structural_tests;
