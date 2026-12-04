@@ -202,26 +202,37 @@ pub fn judge(p: &Probe) -> (Unit, String) {
 pub const MIN_COSINE: f32 = 0.9999;
 
 /// One graphics adapter's run of the image encoder on the first image: `ms` `None` = it failed
-/// (load or run); `cosine` against the CPU's output.
+/// (load or run); `cosine` against the CPU's output, `None` = not compared (the timed run was
+/// stopped at its limit, `ms` = that limit).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GraphicsTry {
     pub adapter: u32,
     pub ms: Option<f64>,
-    pub cosine: f32,
+    pub cosine: Option<f32>,
+}
+
+/// Time limits of one graphics adapter's runs while measuring, from the CPU's time `cpu_ms` for the
+/// same image: the first run (DirectML fuses its graph there) [`CLEARLY_SLOWER`] times the CPU's;
+/// the timed run stops where it could no longer win ([`MIN_SPEEDUP`]).
+pub fn graphics_limits(cpu_ms: f64) -> (f64, f64) {
+    (CLEARLY_SLOWER * cpu_ms, cpu_ms / MIN_SPEEDUP)
 }
 
 /// The adapter to keep for the image encoder after measuring it against the CPU (`cpu_ms`):
 /// each try is judged like the chat model's quick test ([`judge`]: at least [`MIN_SPEEDUP`],
-/// same results = cosine ≥ [`MIN_COSINE`]); of those that pass, the fastest; none = the CPU.
+/// same results = cosine ≥ [`MIN_COSINE`]); of those that pass, the fastest; none = the CPU. A try
+/// stopped at its time limit (not compared) never wins.
 /// The reason names every try (for the log).
 pub fn pick_graphics(cpu_ms: f64, tries: &[GraphicsTry]) -> (Option<u32>, String) {
     let mut best: Option<GraphicsTry> = None;
     let mut parts = Vec::new();
     for t in tries {
-        let probe = Probe { gpu: t.ms.map(|ms| Timing { ms }), cpu: Some(Timing { ms: cpu_ms }), agree: t.cosine >= MIN_COSINE };
+        let agree = t.cosine.is_none_or(|c| c >= MIN_COSINE);
+        let probe = Probe { gpu: t.ms.map(|ms| Timing { ms }), cpu: Some(Timing { ms: cpu_ms }), agree };
         let (unit, why) = judge(&probe);
-        parts.push(format!("adapter {}: {why}, cosine {:.6}", t.adapter, t.cosine));
-        if unit == Unit::Gpu && best.is_none_or(|b| t.ms < b.ms) {
+        let compared = t.cosine.map_or("stopped at its time limit".to_string(), |c| format!("cosine {c:.6}"));
+        parts.push(format!("adapter {}: {why}, {compared}", t.adapter));
+        if unit == Unit::Gpu && t.cosine.is_some() && best.is_none_or(|b| t.ms < b.ms) {
             best = Some(*t);
         }
     }

@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use image::imageops::FilterType;
 use image::DynamicImage;
 use ndarray::{Array2, Array3};
-use ort::session::Session;
+use ort::session::{RunOptions, Session};
 use ort::value::Tensor;
 
 use super::onnx::OrtEmbedder;
@@ -106,11 +106,15 @@ impl OrtImageEmbedder {
         let position_ids =
             Array3::from_shape_vec((1, budget, 2), pos).map_err(|e| CoreError::Embedding(e.to_string()))?;
 
-        let run = |session: &mut Session| -> Result<Array2<f32>> {
-            let outputs = session.run(ort::inputs![
+        let run = |session: &mut Session, options: Option<&RunOptions>| -> Result<Array2<f32>> {
+            let inputs = ort::inputs![
                 "pixel_values" => Tensor::from_array(pixel_values.clone())?,
                 "pixel_position_ids" => Tensor::from_array(position_ids.clone())?,
-            ])?;
+            ];
+            let outputs = match options {
+                Some(o) => session.run_with_options(inputs, o)?,
+                None => session.run(inputs)?,
+            };
             let (shape, data) = outputs["image_features"].try_extract_tensor::<f32>()?;
             let (n, d) = (shape[0] as usize, shape[1] as usize);
             Array2::from_shape_vec((n, d), data.to_vec()).map_err(|e| CoreError::Embedding(e.to_string()))

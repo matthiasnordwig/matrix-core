@@ -207,8 +207,8 @@ fn whisper_device_follows_the_rule_on_made_up_machines() {
 /// never from the kind of device.
 #[test]
 fn image_encoder_keeps_the_fastest_way_that_computes_the_same() {
-    let t = |adapter, ms, cosine| GraphicsTry { adapter, ms, cosine };
-    let cases: [(&str, f64, Vec<GraphicsTry>, Option<u32>); 8] = [
+    let t = |adapter, ms, cosine| GraphicsTry { adapter, ms, cosine: Some(cosine) };
+    let cases: [(&str, f64, Vec<GraphicsTry>, Option<u32>); 9] = [
         ("one adapter, 3.5x faster, same output", 600.0, vec![t(0, Some(170.0), 0.9999999)], Some(0)),
         ("one adapter, slower than the CPU", 600.0, vec![t(0, Some(900.0), 1.0)], None),
         ("faster, but only a little (noise)", 600.0, vec![t(0, Some(550.0), 1.0)], None),
@@ -217,11 +217,26 @@ fn image_encoder_keeps_the_fastest_way_that_computes_the_same() {
         ("two adapters: the faster one", 600.0, vec![t(0, Some(400.0), 1.0), t(1, Some(150.0), 1.0)], Some(1)),
         ("two adapters: the faster one deviates", 600.0, vec![t(0, Some(400.0), 1.0), t(1, Some(150.0), 0.98)], Some(0)),
         ("no adapter to try", 600.0, vec![], None),
+        ("stopped at its time limit (not compared)", 600.0, vec![GraphicsTry { adapter: 0, ms: Some(470.0), cosine: None }], None),
     ];
     for (what, cpu, tries, want) in cases {
         let (got, reason) = pick_graphics(cpu, &tries);
         assert_eq!(got, want, "{what}: {reason}");
         assert!(!reason.is_empty());
+    }
+}
+
+/// The measurement's time limits come from the CPU's time for the same image, not from a fixed
+/// number: the timed graphics run stops where it could no longer win, the first one (DirectML
+/// fuses its graph there) gets more room.
+#[test]
+fn measuring_limits_follow_the_cpu_time() {
+    for cpu_ms in [40.0, 600.0, 5000.0] {
+        let (first, timed) = graphics_limits(cpu_ms);
+        assert!((timed - cpu_ms / MIN_SPEEDUP).abs() < 1e-9, "a slower run cannot win ({cpu_ms})");
+        assert!(first > cpu_ms && first > timed, "the first run may fuse the graph ({cpu_ms})");
+        let (first2, timed2) = graphics_limits(2.0 * cpu_ms);
+        assert!((first2 - 2.0 * first).abs() < 1e-6 && (timed2 - 2.0 * timed).abs() < 1e-6, "proportional");
     }
 }
 

@@ -116,6 +116,37 @@ fn real_encoder_is_prepared_and_no_target_shape_holds_a_zero() {
     }
 }
 
+/// A run over its time limit is stopped (ONNX Runtime's terminate), one within it is not: the
+/// measurement on the first image never waits on a slow graphics unit beyond what could still win.
+#[test]
+#[ignore]
+fn a_run_over_its_limit_is_stopped() {
+    use std::time::Duration;
+
+    use ndarray::Array3;
+    use ort::value::Tensor;
+
+    use super::onnx_ep::session_on;
+    use super::vision_prep::{positions, PATCH};
+    use super::vision_way::run_within;
+    use crate::compute::Unit;
+    let Some(path) = real_encoder() else { return };
+    let mut session = session_on(Unit::Cpu).unwrap().commit_from_file(&path).unwrap();
+    let patches = max_patches(APP_SOFT_TOKENS, POOL);
+    let (rows, cols) = (30, patches / 30); // both multiples of the 3×3 pooling
+    let mut once = |limit: Duration| {
+        let pv = Array3::<f32>::zeros((1, patches, PATCH * PATCH * 3));
+        let pos = Array3::from_shape_vec((1, patches, 2), positions(rows, cols)).unwrap();
+        run_within(limit, |options| {
+            let out = session.run_with_options(ort::inputs!["pixel_values" => Tensor::from_array(pv)?, "pixel_position_ids" => Tensor::from_array(pos)?], options)?;
+            Ok(out["image_features"].try_extract_tensor::<f32>()?.1.len())
+        })
+        .unwrap()
+    };
+    assert_eq!(once(Duration::from_millis(1)), None, "stopped");
+    assert!(once(Duration::from_secs(120)).is_some_and(|n| n > 0), "finished");
+}
+
 #[cfg(feature = "pdf-render")]
 mod real_vectors {
     use std::sync::{Arc, Mutex};
@@ -214,7 +245,8 @@ mod real_vectors {
         let seen = seen.lock().unwrap();
         eprintln!("events: {seen:?}");
         if measured {
-            assert!(matches!(seen.first(), Some(VisionEvent::Chosen { .. })), "the first image measures");
+            // Clean also when a slow adapter was stopped at its time limit (too slow is a result).
+            assert!(matches!(seen.first(), Some(VisionEvent::Chosen { clean: true, .. })), "the first image measures, cleanly");
         } else {
             assert!(seen.is_empty() && app.vision_unit() == Unit::Cpu);
         }
@@ -254,7 +286,7 @@ mod real_vectors {
         let cpu = OrtImageEmbedder::with_text_on(text.clone(), &original, Unit::Cpu).unwrap().with_max_soft_tokens(APP_SOFT_TOKENS);
         let plan = Plan { cpu_path: original.clone(), graphics_path: Some(original.clone()), adapters: vec![], hint: None };
         let (events, seen) = collect();
-        let e = OrtImageEmbedder::with_plan(text, plan, Start::Graphics { adapter: 99, failures: 0 }, Some(events)).unwrap().with_max_soft_tokens(APP_SOFT_TOKENS);
+        let e = OrtImageEmbedder::with_plan(text, plan, Start::Graphics { adapter: 99 }, Some(events)).unwrap().with_max_soft_tokens(APP_SOFT_TOKENS);
         assert_eq!(e.vision_unit(), Unit::Cpu);
         assert!(matches!(&seen.lock().unwrap()[..], [VisionEvent::GraphicsFailed { adapter: Some(99), failures: 1, cpu_from_now: false, .. }]));
         assert_same(&vectors(&cpu, &pages[..1]), &vectors(&e, &pages[..1]), 0.99999, "after the failed load");
