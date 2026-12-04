@@ -102,7 +102,7 @@ impl Database {
     /// already made): in one savepoint read what hangs at `old`'s chunks, delete
     /// `old` (its sheet tables too; nothing is parked), place the evidence,
     /// review links and extracted marks onto `new` by content (module comment)
-    /// and confirm `new`'s `pending` source row (`source_files`). One savepoint,
+    /// and confirm `new`'s `pending` source row (`source_files`); `old`'s places of the same content move to `new`. One savepoint,
     /// so a crash leaves either `old` with a still `pending` `new` (removed by the
     /// next update, `resync::leftovers`) or `new` alone — never both as final.
     /// What finds no place is counted in the report (`unplaced`), never silent.
@@ -126,6 +126,13 @@ impl Database {
                 [new],
             )?;
             let graph = read_document_graph(&self.conn, old)?;
+            // `old`'s places with the content `new` was read from are places of `new` (the same file read again
+            // keeps its copies elsewhere); a place with other content goes with `old`.
+            self.conn.execute(
+                "UPDATE OR IGNORE source_files SET document_id = ?2
+                  WHERE document_id = ?1 AND sha256 IN (SELECT sha256 FROM source_files WHERE document_id = ?2)",
+                [old, new],
+            )?;
             self.conn.execute("DELETE FROM documents WHERE id = ?1", [old])?;
             self.conn.execute("UPDATE source_files SET pending = 0 WHERE document_id = ?1", [new])?;
             match graph {

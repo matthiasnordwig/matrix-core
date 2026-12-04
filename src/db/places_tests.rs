@@ -226,3 +226,23 @@ fn the_fold_keeps_the_document_that_has_the_passages() {
     assert_eq!(db.places_of(&[read]).unwrap()[&read].len(), 2, "both places on the kept document");
     assert_eq!(db.merge_duplicate_files().unwrap(), 0);
 }
+
+/// Regression: a document read again from the same file (an older PDF updated, `replace_document_by`) lost every
+/// other place it had — a copy in a shared folder was no longer named, although the new version is that same content.
+/// Places with the new version's content move to it; a place with other content goes with the old version.
+#[test]
+fn a_document_read_again_keeps_its_other_places_of_the_same_content() {
+    let db = Database::open_in_memory().unwrap();
+    let ctx = context(&db);
+    let old = document(&db, ctx, "Vertrag.pdf", "Kaution zwei Monatsmieten");
+    db.add_place(&place(old, ctx, "/data/originals/1/a/Vertrag.pdf", "same")).unwrap();
+    db.add_place(&place(old, ctx, "/share/Vertrag.pdf", "same")).unwrap();
+    db.add_place(&place(old, ctx, "/share/alt/Vertrag.pdf", "earlier")).unwrap();
+    let new = document(&db, ctx, "Vertrag.pdf", "Kaution zwei Monatsmieten");
+    db.record_source_file(&place(new, ctx, "/data/originals/1/b/Vertrag.pdf", "same"), true).unwrap();
+
+    db.replace_document_by(old, new).unwrap();
+    let places: Vec<String> = db.places_of(&[new]).unwrap().remove(&new).unwrap().into_iter().map(|(p, _)| p).collect();
+    assert!(places.contains(&"/share/Vertrag.pdf".to_string()), "{places:?}");
+    assert_eq!(places.len(), 3, "both earlier places of this content and the new one: {places:?}");
+}
