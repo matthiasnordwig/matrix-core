@@ -161,3 +161,29 @@ fn list_communities_missing_vector_skips_vectored_and_empty_summary_rows() {
     assert_eq!(rows.len(), 1, "only the summarized-but-unvectored row needs embedding");
     assert_eq!(rows[0].id, missing);
 }
+
+/// The delete question of a profile names what goes with it: its lenses and the collections they are in — and
+/// the delete then takes exactly those, with their topics.
+#[test]
+fn a_profiles_lens_use_counts_what_its_delete_takes() {
+    let db = db();
+    let (ctx_a, _) = seed_context_with_chunk(&db, "UseA");
+    let (ctx_b, _) = seed_context_with_chunk(&db, "UseB");
+    let lens_a = lens(&db, ctx_a, "one");
+    let profile: i64 =
+        db.conn.query_row("SELECT ontology_profile_id FROM ontology_lenses WHERE id = ?1", [lens_a], |r| r.get(0)).unwrap();
+    db.get_or_create_lens(ctx_b, "three", profile, false).unwrap();
+    let other = lens(&db, ctx_b, "other profile");
+    db.conn
+        .execute("INSERT INTO ontology_communities (context_id, lens_id, community_label, summary_text) VALUES (?1, ?2, 't', 's')", [ctx_a, lens_a])
+        .unwrap();
+
+    assert_eq!(db.ontology_profile_lens_use(profile).unwrap(), (2, 2));
+    assert_eq!(db.ontology_profile_lens_use(999_999).unwrap(), (0, 0));
+    assert!(db.delete_ontology_profile(profile).unwrap());
+    let left: Vec<i64> =
+        db.conn.prepare("SELECT id FROM ontology_lenses").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    assert_eq!(left, vec![other], "exactly the counted lenses went");
+    let topics: i64 = db.conn.query_row("SELECT COUNT(*) FROM ontology_communities WHERE lens_id = ?1", [lens_a], |r| r.get(0)).unwrap();
+    assert_eq!(topics, 0, "with their topics");
+}
