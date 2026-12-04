@@ -15,9 +15,8 @@
 //! (ASPEED, Matrox) never count: no driver would give them Vulkan. A maker not in the list gets the
 //! notice without a link ([`driver_page`] `None`).
 //!
-//! [`system_adapters`] reads the present display devices through SetupAPI (Windows with
-//! `gguf-vulkan`); elsewhere it is empty: Apple runs on Metal, and the Linux build has no
-//! llama.cpp at all. [`has_driver`] (an adapter with its driver) also decides whether the image
+//! [`system_adapters`] reads the present display devices through SetupAPI (Windows, every build);
+//! elsewhere it is empty: Apple runs on Metal, and the Linux build has no llama.cpp at all. [`has_driver`] (an adapter with its driver) also decides whether the image
 //! encoder goes to DirectML (`super::vision_encoder_unit`).
 
 use serde::Serialize;
@@ -113,19 +112,19 @@ pub fn notice(local_chat: bool, adapters: &[Adapter], backend_gpus: impl FnOnce(
     Some(DriverNotice { gpu: (!generic).then(|| adapter.name.trim().to_string()), vendor, driver_url: driver_page(vendor) })
 }
 
-/// The display devices present now (Windows with `gguf-vulkan`, SetupAPI); empty elsewhere.
+/// The display devices present now (Windows, SetupAPI); empty elsewhere.
 pub fn system_adapters() -> Vec<Adapter> {
-    #[cfg(all(windows, feature = "gguf-vulkan"))]
+    #[cfg(windows)]
     {
         windows_adapters::list()
     }
-    #[cfg(not(all(windows, feature = "gguf-vulkan")))]
+    #[cfg(not(windows))]
     {
         Vec::new()
     }
 }
 
-#[cfg(all(windows, feature = "gguf-vulkan"))]
+#[cfg(windows)]
 mod windows_adapters {
     use super::{pci_vendor, Adapter};
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
