@@ -395,6 +395,8 @@ mod tests_props;
 #[cfg(test)]
 mod context_ids_tests;
 #[cfg(test)]
+mod old_stock_tests;
+#[cfg(test)]
 mod grid_run_info_tests;
 #[cfg(test)]
 mod structural_profile_migration_tests;
