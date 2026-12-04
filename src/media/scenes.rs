@@ -133,13 +133,13 @@ pub fn colours(a: &Signature, b: &Signature) -> f32 {
 #[derive(Debug, Clone, PartialEq)]
 pub struct View {
     sig: Signature,
-    /// Brightness of [`VIEW_W`] × [`VIEW_H`] cells.
-    fine: Vec<f32>,
+    /// Brightness of [`VIEW_W`] × [`VIEW_H`] cells; fewer for a smaller picture (`luma_area` never enlarges).
+    fine: crate::media::Gray,
 }
 
 impl View {
     pub fn of(p: &Picture) -> Self {
-        View { sig: Signature::of(p), fine: p.luma_area(VIEW_W as u32, VIEW_H as u32).px }
+        View { sig: Signature::of(p), fine: p.luma_area(VIEW_W as u32, VIEW_H as u32) }
     }
 }
 
@@ -148,13 +148,18 @@ impl View {
 /// share (exposure). No tolerance for a shift by part of a cell: with it, two pages of regular lines of
 /// text matched each other.
 pub fn view_difference(a: &View, b: &View) -> f32 {
-    let (w, h) = (VIEW_W, VIEW_H);
+    // Stills of one video have one size; views of different sizes show different things.
+    if (a.fine.width, a.fine.height) != (b.fine.width, b.fine.height) {
+        return 1.0;
+    }
+    let (w, h) = (a.fine.width as i32, a.fine.height as i32);
+    let (a, b) = (&a.fine.px, &b.fine.px);
     let mut best = 1f32;
     for dy in -(h / 12)..=h / 12 {
         for dx in -(w / 12)..=w / 12 {
             let mut diffs: Vec<f32> = (0.max(-dy)..h.min(h - dy))
                 .flat_map(|y| (0.max(-dx)..w.min(w - dx)).map(move |x| (x, y)))
-                .map(|(x, y)| b.fine[((y + dy) * w + x + dx) as usize] - a.fine[(y * w + x) as usize])
+                .map(|(x, y)| b[((y + dy) * w + x + dx) as usize] - a[(y * w + x) as usize])
                 .collect();
             let n = diffs.len().max(1);
             let shared = *diffs.clone().select_nth_unstable_by(n / 2, f32::total_cmp).1;

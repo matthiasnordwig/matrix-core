@@ -213,3 +213,18 @@ fn the_same_view_after_a_shake_is_the_same_two_white_pages_are_not() {
     assert!(!same_view(&view(&a), &view(&shaken(&b, 4))), "{}", view_difference(&view(&a), &view(&shaken(&b, 4))));
     assert!(!same_view(&view(&leaflet), &view(&a)));
 }
+
+/// A video smaller than the comparison view (a 64 × 36 clip): its stills are compared at their own size.
+#[test]
+fn stills_smaller_than_the_view_are_compared_without_panicking() {
+    let (w, h) = (64u32, 36u32);
+    let grey = |v: u8| vec![v; (w * h * 3) as usize];
+    let (a, b) = (grey(40), grey(200));
+    let mut half = grey(40);
+    half[..(w * h * 3 / 2) as usize].fill(220);
+    let view = |rgb: &[u8]| View::of(&Picture::new(w, h, rgb).unwrap());
+    assert_eq!(view_difference(&view(&a), &view(&a)), 0.0);
+    assert_eq!(view_difference(&view(&a), &view(&b)), 0.0, "one change shared by all cells is exposure");
+    assert!(view_difference(&view(&a), &view(&half)) > 0.3, "half the picture changed");
+    assert!(same_view(&view(&a), &view(&a)));
+}
