@@ -178,8 +178,11 @@ fn a_profiles_lens_use_counts_what_its_delete_takes() {
         .execute("INSERT INTO ontology_communities (context_id, lens_id, community_label, summary_text) VALUES (?1, ?2, 't', 's')", [ctx_a, lens_a])
         .unwrap();
 
-    assert_eq!(db.ontology_profile_lens_use(profile).unwrap(), (2, 2));
-    assert_eq!(db.ontology_profile_lens_use(999_999).unwrap(), (0, 0));
+    assert_eq!(db.ontology_profile_lens_use(profile).unwrap(), (2, 2, 0));
+    // A collection that chose the profile is named too (its choice falls back to none), with or without a lens.
+    db.conn.execute("UPDATE contexts SET ontology_profile_id = ?1 WHERE id = ?2", [profile, ctx_a]).unwrap();
+    assert_eq!(db.ontology_profile_lens_use(profile).unwrap(), (2, 2, 1));
+    assert_eq!(db.ontology_profile_lens_use(999_999).unwrap(), (0, 0, 0));
     assert!(db.delete_ontology_profile(profile).unwrap());
     let left: Vec<i64> =
         db.conn.prepare("SELECT id FROM ontology_lenses").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();

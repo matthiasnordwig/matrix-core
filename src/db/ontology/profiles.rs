@@ -67,13 +67,15 @@ impl Database {
         self.ontology_profile(id).map(|p| p.unwrap())
     }
 
-    /// What goes with profile `id` when it is deleted: `(lenses, collections)` — its lenses (with their topics and
-    /// summaries, by cascade) and the collections they are in.
-    pub fn ontology_profile_lens_use(&self, id: i64) -> Result<(i64, i64)> {
+    /// What deleting profile `id` touches: `(lenses, collections, chosen_by)` — its lenses (with their topics and
+    /// summaries, by cascade), the collections they are in, and the collections that chose the profile (their
+    /// choice falls back to none, `delete_ontology_profile`).
+    pub fn ontology_profile_lens_use(&self, id: i64) -> Result<(i64, i64, i64)> {
         Ok(self.conn.query_row(
-            "SELECT COUNT(*), COUNT(DISTINCT context_id) FROM ontology_lenses WHERE ontology_profile_id = ?1",
+            "SELECT COUNT(*), COUNT(DISTINCT context_id), (SELECT COUNT(*) FROM contexts WHERE ontology_profile_id = ?1)
+             FROM ontology_lenses WHERE ontology_profile_id = ?1",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?)
     }
 
