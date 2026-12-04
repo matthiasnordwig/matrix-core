@@ -146,6 +146,41 @@ fn merge_keeps_the_open_reviews_of_collapsed_edges() {
     assert_eq!(quote.as_deref(), Some("founded by Sam Altman"), "the quote of the collapsed edge fills the missing one");
 }
 
+/// Evidence parked for a deleted document (waiting for the same file to come back) names its edge; when that edge
+/// collapses into the winner's in a merge, the parked evidence follows it instead of going with it.
+#[test]
+fn merge_keeps_the_parked_evidence_of_collapsed_edges() {
+    let db = db();
+    let (ctx, chunk_id) = seed_context_with_chunk(&db, "CtxParked");
+    let keep = node(&db, ctx, "OpenAI", "ORG");
+    let dup = node(&db, ctx, "Open AI", "ORG");
+    let other = node(&db, ctx, "Sam Altman", "PERSON");
+    let kept_out = edge(&db, ctx, chunk_id, keep.id, other.id, "FOUNDED_BY");
+    let dup_out = edge(&db, ctx, chunk_id, dup.id, other.id, "FOUNDED_BY");
+    let kept_in = edge(&db, ctx, chunk_id, other.id, keep.id, "WORKS_AT");
+    let dup_in = edge(&db, ctx, chunk_id, other.id, dup.id, "WORKS_AT");
+    db.conn
+        .execute_batch(&format!(
+            "INSERT INTO ontology_parked_documents (id, context_id, text_fingerprint) VALUES (1, {ctx}, 'fp');
+             INSERT INTO ontology_parked_chunks (id, parked_document_id, char_start, char_end) VALUES (1, 1, 0, 10);
+             INSERT INTO ontology_parked_evidence (parked_chunk_id, edge_id, evidence) VALUES (1, {}, 'out'), (1, {}, 'in');",
+            dup_out.id, dup_in.id
+        ))
+        .unwrap();
+
+    db.merge_ontology_nodes(&[(keep.id, dup.id)]).unwrap();
+    let mut parked: Vec<(i64, String)> = db
+        .conn
+        .prepare("SELECT edge_id, evidence FROM ontology_parked_evidence")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    parked.sort();
+    assert_eq!(parked, vec![(kept_out.id, "out".to_string()), (kept_in.id, "in".to_string())]);
+}
+
 #[test]
 fn get_ontology_node_single_fetch_matches_list_shape() {
     let db = db();
