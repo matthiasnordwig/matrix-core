@@ -77,8 +77,13 @@ impl Database {
         )?)
     }
 
+    /// Deletes the profile. Collections that chose it lose that choice: `contexts.ontology_profile_id`
+    /// (schema_v22) has no `ON DELETE SET NULL`, so it is cleared here — otherwise a profile in use
+    /// could not be deleted at all.
     pub fn delete_ontology_profile(&self, id: i64) -> Result<bool> {
-        let rows = self.conn.execute("DELETE FROM ontology_profiles WHERE id = ?1", [id])?;
-        Ok(rows > 0)
+        self.in_savepoint("delete_ontology_profile", || {
+            self.conn.execute("UPDATE contexts SET ontology_profile_id = NULL WHERE ontology_profile_id = ?1", [id])?;
+            Ok(self.conn.execute("DELETE FROM ontology_profiles WHERE id = ?1", [id])? > 0)
+        })
     }
 }

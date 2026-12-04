@@ -39,6 +39,27 @@ fn ontology_profile_crud_round_trip() {
     assert!(db.ontology_profile(created.id).unwrap().is_none());
 }
 
+/// A profile a collection has chosen for its graph can be deleted: the collection falls back to "none"
+/// (`contexts.ontology_profile_id`, schema_v22, has no `ON DELETE SET NULL` of its own).
+#[test]
+fn deleting_a_profile_a_collection_uses_clears_the_choice() {
+    let db = db();
+    let profile = db
+        .create_ontology_profile(&NewOntologyProfile {
+            name: "Legal".into(),
+            entity_types_json: "[\"PERSON\"]".into(),
+            relation_types_json: "[\"RELATED_TO\"]".into(),
+            extract_prompt: None,
+            dedup_prompt: None,
+            community_prompt: None,
+        })
+        .unwrap();
+    let ctx = db.create_context(&NewContext { name: "c".into(), ontology_profile_id: Some(profile.id), ..Default::default() }).unwrap();
+
+    assert!(db.delete_ontology_profile(profile.id).unwrap());
+    assert_eq!(db.context(ctx.id).unwrap().unwrap().ontology_profile_id, None);
+}
+
 // --- nodes ----------------------------------------------------------------
 
 #[test]
