@@ -21,12 +21,18 @@
 
 use crate::{Database, Result};
 
+/// What separates the terms of a query: whitespace, and NUL — FTS5 reads its query as a C string, so a
+/// NUL inside a quoted term ended the query there ("unterminated string").
+fn is_term_gap(c: char) -> bool {
+    c.is_whitespace() || c == '\0'
+}
+
 /// Turn an arbitrary user query into a safe FTS5 MATCH expression. Returns
 /// `None` when the query has no usable tokens (empty / whitespace only), in
 /// which case the caller should short-circuit to an empty result.
 pub(crate) fn escape_fts_query(raw: &str) -> Option<String> {
     let mut quoted: Vec<String> = Vec::new();
-    for term in raw.split_whitespace() {
+    for term in raw.split(is_term_gap) {
         // Drop terms that carry no alphanumeric content (e.g. a lone "§"),
         // which would otherwise become an empty "" phrase.
         if !term.chars().any(|c| c.is_alphanumeric()) {
@@ -157,7 +163,7 @@ pub(crate) fn escape_fts_phrase(raw: &str) -> Option<String> {
     }
     // Rebuild from whitespace-split tokens so tabs/newlines/runs collapse to one
     // space inside the phrase; double any embedded quote to keep it one string.
-    let joined = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let joined = raw.split(is_term_gap).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ");
     let escaped = joined.replace('"', "\"\"");
     Some(format!("\"{escaped}\""))
 }

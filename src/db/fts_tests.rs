@@ -289,3 +289,20 @@ fn equal_bm25_share_one_rank() {
     assert_eq!(rank(c), 1, "the passage with zebra three times ranks first: {hits:?}");
     assert_eq!(rank(a), 2, "the tie takes the rank of the first of it: {hits:?}");
 }
+
+/// A question with a NUL character in it (text copied out of a PDF or a table cell): FTS5 reads its
+/// query only up to the NUL, so the quoted term never closed and the search failed with
+/// "unterminated string". The NUL separates words like any other non-letter.
+#[test]
+fn a_nul_character_in_the_question_does_not_fail_the_search() {
+    let db = Database::open_in_memory().unwrap();
+    let (ctx, doc) = seed_ctx(&db);
+    let hit = add_chunk(&db, ctx, doc, 0, "Die Kündigungsfrist beträgt drei Monate.");
+    add_chunk(&db, ctx, doc, 1, "Etwas ganz anderes.");
+
+    let ids = |r: Vec<(i64, usize)>| r.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+    assert_eq!(ids(db.keyword_search_context(ctx, "wie lang\0Kündigungsfrist", 5, None).unwrap()), vec![hit]);
+    assert_eq!(ids(db.keyword_search_context(ctx, "Kündigungsfrist\0", 5, None).unwrap()), vec![hit]);
+    assert_eq!(ids(db.phrase_search_context(ctx, "drei\0Monate", 5, None).unwrap()), vec![hit]);
+    assert!(db.keyword_search_context(ctx, "\0", 5, None).unwrap().is_empty());
+}
