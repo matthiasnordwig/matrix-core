@@ -40,6 +40,11 @@ mod glibc_compat;
 pub mod vision_prep;
 #[cfg(feature = "onnx")]
 pub mod vision;
+/// The image encoder prepared for DirectML (known file only); reads it with `onnx_proto`.
+#[cfg(feature = "onnx")]
+pub mod vision_directml;
+/// Minimal reader for ONNX model files (graph nodes, attributes, int64 initializers), pure.
+pub mod onnx_proto;
 
 /// Image search over graphics pages: the pure rule/offset/page→chunk logic is
 /// always compiled (`page_select`); PDF rendering needs `pdf-render`.
@@ -78,5 +83,9 @@ mod tests_provenance;
 mod tests_language;
 #[cfg(test)]
 mod tests_props;
+#[cfg(test)]
+mod tests_onnx_proto;
+#[cfg(all(test, feature = "onnx"))]
+mod tests_vision_directml;
 #[cfg(all(test, feature = "onnx"))]
 mod tests_onnx;

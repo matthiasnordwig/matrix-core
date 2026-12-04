@@ -202,3 +202,31 @@ fn whisper_device_follows_the_rule_on_made_up_machines() {
         assert_eq!(whisper_gpu_device(unit, &kinds), want, "{kinds:?} metal {metal}");
     }
 }
+
+/// The image encoder (ONNX): the graphics unit only through DirectML (a Windows build), with a
+/// display adapter that has its driver, and for an encoder file prepared for DirectML.
+#[test]
+fn image_encoder_unit_in_every_constellation() {
+    use crate::compute::driver::Adapter;
+    let card = |name: &str, vendor_id| Adapter { name: name.into(), vendor_id };
+    let nvidia = [card("NVIDIA GeForce RTX 4070", 0x10DE)];
+    let amd = [card("AMD Radeon RX 7900 XTX", 0x1002)];
+    let intel_igpu = [card("Intel(R) UHD Graphics 770", 0x8086)];
+    let no_driver = [card("Microsoft Basic Display Adapter", 0x10DE)];
+    let virtual_only = [card("Microsoft Hyper-V Video", 0x1414)];
+    let cases: [(&str, bool, &[Adapter], bool, Unit); 10] = [
+        ("Windows, NVIDIA card, prepared file", true, &nvidia, true, Unit::Gpu),
+        ("Windows, AMD card, prepared file", true, &amd, true, Unit::Gpu),
+        ("Windows, integrated Intel graphics", true, &intel_igpu, true, Unit::Gpu),
+        ("Windows, card without its driver", true, &no_driver, true, Unit::Cpu),
+        ("Windows in a virtual machine", true, &virtual_only, true, Unit::Cpu),
+        ("Windows without any display adapter", true, &[], true, Unit::Cpu),
+        ("Windows, unknown encoder file", true, &amd, false, Unit::Cpu),
+        ("Mac (CoreML measured never faster)", false, &[], true, Unit::Cpu),
+        ("iPhone", false, &[], false, Unit::Cpu),
+        ("Linux with an AMD card (no DirectML)", false, &amd, true, Unit::Cpu),
+    ];
+    for (what, directml, adapters, prepared, want) in cases {
+        assert_eq!(vision_encoder_unit(directml, adapters, prepared), want, "{what}");
+    }
+}

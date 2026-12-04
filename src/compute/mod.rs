@@ -6,9 +6,9 @@
 //! 1. **Rule, free:** [`gguf_verdict`] from the devices llama.cpp reports. No graphics unit, or a
 //!    model that does not fit: CPU. Apple's Metal and a dedicated card the whole model plus its
 //!    context fits on: graphics unit. Everything else (an integrated graphics unit, part of the
-//!    layers only): a quick test. The ONNX models (search model and its image encoder, ONNX
-//!    reranker, PaddleOCR) stay on the CPU, measured against the graphics unit with
-//!    `embedding/onnx_ep.rs` (`handbuch/core.md` "Rechenweg").
+//!    layers only): a quick test. The ONNX models (search model, ONNX reranker, PaddleOCR) stay on
+//!    the CPU, measured against the graphics unit with `embedding/onnx_ep.rs` (`handbuch/core.md`
+//!    "Rechenweg"); the image encoder goes to DirectML under Windows ([`vision_encoder_unit`]).
 //! 2. **Quick test, once:** the engine measures both ways ([`Timing`]) and [`judge`] decides. The
 //!    result is kept under [`probe_key`] (device, driver, model file, build), so it runs again only
 //!    when one of them changes.
@@ -89,6 +89,18 @@ pub fn dedicated_memory(gpus: &[Gpu]) -> Option<u64> {
 /// graphics backend at all: a PC without a Vulkan driver, a build without llama.cpp's GPU part).
 pub fn small_model_unit(metal: bool, gpus: &[Gpu]) -> Unit {
     if metal || gpus.iter().any(|g| !g.integrated) {
+        Unit::Gpu
+    } else {
+        Unit::Cpu
+    }
+}
+
+/// The image encoder (ONNX, `embedding/vision_directml.rs`): the graphics unit only through
+/// DirectML (`directml`: a Windows build), with a display adapter that has its driver
+/// ([`driver::has_driver`]), and for an encoder file prepared for DirectML (`prepared`); else the CPU.
+/// CoreML was never faster on a Mac, other ONNX models stay on the CPU (`handbuch/core.md` "Rechenweg").
+pub fn vision_encoder_unit(directml: bool, adapters: &[driver::Adapter], prepared: bool) -> Unit {
+    if directml && prepared && adapters.iter().any(driver::has_driver) {
         Unit::Gpu
     } else {
         Unit::Cpu

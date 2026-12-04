@@ -1,0 +1,199 @@
+//! Tests for `vision_directml.rs` (the image encoder prepared for DirectML) and the encoder's way in
+//! `vision.rs`. The checks on the real encoder need its files and are ignored by default:
+//!   MATRIX_VISION_ENCODER=<folder of embeddinggemma-2-ONNX>/vision_encoder_q4.onnx \
+//!   cargo test --release --features onnx-download,pdf-render --lib vision_directml -- --ignored --nocapture
+//! (the folder also holds `model.onnx` and `tokenizer.json`; the images are pages of
+//! `Beipspieldokumente/KfW-Finanzbericht-2025-Auszug.pdf`). Under Windows with a graphics card they
+//! compare DirectML with the CPU, elsewhere the prepared file with the original, both on the CPU.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+
+use super::onnx_proto::{allowzero_off, graph, reshape_targets};
+use super::vision_directml::*;
+use super::vision_prep::{max_patches, APP_SOFT_TOKENS, POOL};
+
+fn sha256(b: &[u8]) -> String {
+    Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("matrix-vision-directml-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+#[test]
+fn an_unknown_file_is_never_prepared() {
+    assert_eq!(prepared_bytes(b"not the known encoder"), None);
+    let dir = temp_dir("unknown");
+    let encoder = dir.join("vision_encoder_q4.onnx");
+    std::fs::write(&encoder, b"some other encoder").unwrap();
+    assert_eq!(prepared_file(&encoder), None);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing written beside it");
+    let (path, unit) = encoder_here(&encoder.to_string_lossy());
+    assert_eq!((path.as_str(), unit), (&*encoder.to_string_lossy(), crate::compute::Unit::Cpu), "stays on today's way");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_missing_file_is_not_prepared() {
+    assert_eq!(prepared_file(Path::new("/nonexistent/vision_encoder_q4.onnx")), None);
+}
+
+#[test]
+fn the_prepared_file_is_not_offered_as_an_encoder() {
+    // The app lists `vision_encoder*.onnx` in a model folder as selectable encoders.
+    assert!(!PREPARED_PREFIX.starts_with("vision_encoder"));
+}
+
+/// The real encoder (`MATRIX_VISION_ENCODER`), or `None` with a note.
+fn real_encoder() -> Option<PathBuf> {
+    match std::env::var("MATRIX_VISION_ENCODER") {
+        Ok(p) => Some(PathBuf::from(p)),
+        Err(_) => {
+            eprintln!("skipped: set MATRIX_VISION_ENCODER");
+            None
+        }
+    }
+}
+
+/// The known file: its checksum, 128 Reshape steps switched, the prepared file's checksum, and no
+/// target shape of any Reshape holds a 0 for the inputs the app sends (one image, padded to the
+/// app's patch budget; batches too, should they ever come).
+#[test]
+#[ignore]
+fn real_encoder_is_prepared_and_no_target_shape_holds_a_zero() {
+    let Some(path) = real_encoder() else { return };
+    let source = std::fs::read(&path).unwrap();
+    assert_eq!(sha256(&source), SOURCE_SHA256);
+    let (switched, changed) = allowzero_off(&source).unwrap();
+    assert_eq!(changed, 128);
+    assert_eq!(sha256(&switched), PREPARED_SHA256);
+    let prepared = prepared_bytes(&source).expect("known file");
+    assert_eq!(prepared, switched);
+    assert!(graph(&prepared).unwrap().nodes.iter().filter(|n| n.op_type == "Reshape").all(|n| n.int("allowzero").is_none_or(|a| a.value == 0)));
+    let patches = max_patches(APP_SOFT_TOKENS, POOL) as i64;
+    for batch in [1, 2, 16] {
+        let shapes = HashMap::from([("pixel_values", vec![batch, patches, 768]), ("pixel_position_ids", vec![batch, patches, 2])]);
+        let targets = reshape_targets(&source, &shapes).unwrap();
+        assert_eq!(targets.len(), 130);
+        for (node, shape) in targets {
+            assert!(!shape.contains(&0), "Reshape #{node}: target {shape:?} holds a 0 (batch {batch})");
+        }
+    }
+}
+
+#[cfg(feature = "pdf-render")]
+mod real_vectors {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::compute::Unit;
+    use crate::embedding::onnx::OrtEmbedder;
+    use crate::embedding::vision::OrtImageEmbedder;
+    use crate::models::{EmbeddingModel, ModelKind};
+
+    fn model(dir: &Path) -> EmbeddingModel {
+        let path = |f: &str| Some(dir.join(f).to_string_lossy().into_owned());
+        EmbeddingModel {
+            id: 1,
+            identifier: "test".into(),
+            kind: ModelKind::LocalOnnx,
+            model_path: path("model.onnx"),
+            tokenizer_path: path("tokenizer.json"),
+            api_config: None,
+            execution_provider: None,
+            is_matryoshka: true,
+            native_dim: 768,
+            default_dim: 768,
+            normalize: true,
+            created_at: 0,
+            tpm_limit: None,
+            rpm_limit: None,
+            max_concurrency: 1,
+            query_prefix: None,
+            document_prefix: None,
+            vision_model_path: None,
+        }
+    }
+
+    /// Graphics pages of the KfW report excerpt (charts, an org chart, tables), as the app renders them.
+    fn pages() -> Vec<Vec<u8>> {
+        let pdf = concat!(env!("CARGO_MANIFEST_DIR"), "/../Beipspieldokumente/KfW-Finanzbericht-2025-Auszug.pdf");
+        let r = crate::embedding::page_render::PageRenderer::open_owned(std::fs::read(pdf).expect("KfW excerpt")).unwrap();
+        [1, 2, 3, 4, 6, 9].iter().map(|&p| r.render_jpeg(p, 100, 85).expect("page").jpeg).collect()
+    }
+
+    /// The encoder (graph and weights) copied into a fresh folder, so the prepared file is written
+    /// there and not into the installation.
+    fn copy_of(path: &Path) -> PathBuf {
+        let dir = temp_dir("copy");
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        std::fs::copy(path, dir.join(&name)).unwrap();
+        std::fs::copy(path.with_file_name(format!("{name}_data")), dir.join(format!("{name}_data"))).unwrap();
+        dir.join(name)
+    }
+
+    fn vectors(e: &OrtImageEmbedder, pages: &[Vec<u8>]) -> Vec<Vec<f32>> {
+        pages.iter().map(|p| e.embed_image_bytes(p).unwrap()).collect()
+    }
+
+    fn assert_same(a: &[Vec<f32>], b: &[Vec<f32>], min: f32, what: &str) {
+        for (i, (x, y)) in a.iter().zip(b).enumerate() {
+            let cos: f32 = x.iter().zip(y).map(|(p, q)| p * q).sum();
+            eprintln!("{what}, page {i}: cosine {cos:.7}");
+            assert!(cos >= min, "{what}, page {i}: cosine {cos}");
+        }
+    }
+
+    /// Today's way (original file, CPU) against the app's way here (`with_text`: DirectML with the
+    /// prepared file under Windows with a card, else the CPU), and the prepared file on the CPU. Stored
+    /// page vectors stay valid when both agree.
+    #[test]
+    #[ignore]
+    fn real_encoder_gives_the_same_vectors_on_the_chosen_unit() {
+        let Some(installed) = real_encoder() else { return };
+        let text = Arc::new(OrtEmbedder::load(&model(installed.parent().unwrap())).unwrap());
+        let path = copy_of(&installed);
+        let original = path.to_string_lossy().into_owned();
+        let pages = pages();
+        let cpu = OrtImageEmbedder::with_text_on(text.clone(), &original, Unit::Cpu).unwrap().with_max_soft_tokens(APP_SOFT_TOKENS);
+        let reference = vectors(&cpu, &pages);
+
+        let prepared = prepared_file(&path).expect("prepared beside the original");
+        assert!(prepared.file_name().unwrap().to_string_lossy().starts_with(PREPARED_PREFIX));
+        let prepared_cpu = OrtImageEmbedder::with_text_on(text.clone(), &prepared.to_string_lossy(), Unit::Cpu).unwrap().with_max_soft_tokens(APP_SOFT_TOKENS);
+        assert_same(&reference, &vectors(&prepared_cpu, &pages), 0.99999, "prepared file on the CPU");
+
+        let app = OrtImageEmbedder::with_text(text, &original).unwrap().with_max_soft_tokens(APP_SOFT_TOKENS);
+        let usable = crate::compute::driver::system_adapters().iter().any(crate::compute::driver::has_driver);
+        if cfg!(windows) && usable {
+            assert_eq!(app.vision_unit(), Unit::Gpu, "Windows with a graphics card: DirectML");
+        } else {
+            assert_eq!(app.vision_unit(), Unit::Cpu);
+        }
+        assert_same(&reference, &vectors(&app, &pages), 0.9999, &format!("app's way ({:?})", app.vision_unit()));
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    /// A graphics session that fails while running (here: the original file on DirectML, which stops
+    /// at its Reshape steps) gives the image to the CPU with the original file, and stays there.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn a_failing_graphics_run_falls_back_to_the_cpu() {
+        let Some(path) = real_encoder() else { return };
+        let original = path.to_string_lossy().into_owned();
+        let text = Arc::new(OrtEmbedder::load(&model(path.parent().unwrap())).unwrap());
+        let pages = pages();
+        let cpu = OrtImageEmbedder::with_text_on(text.clone(), &original, Unit::Cpu).unwrap().with_max_soft_tokens(APP_SOFT_TOKENS);
+        let failing = OrtImageEmbedder::on(text, &original, Unit::Gpu, Some(&original)).unwrap().with_max_soft_tokens(APP_SOFT_TOKENS);
+        assert_eq!(failing.vision_unit(), Unit::Gpu);
+        assert_same(&vectors(&cpu, &pages[..2]), &vectors(&failing, &pages[..2]), 0.99999, "after the fallback");
+        assert_eq!(failing.vision_unit(), Unit::Cpu);
+    }
+}
