@@ -201,10 +201,15 @@ impl PageRenderer {
     /// The page images to store, one at a time in page order: every graphics page plus the 1-based
     /// `also` pages (scanned pages, stored even when the graphics rule misses them), each as a JPEG
     /// at [`IMAGE_DPI`]. Each page goes to `each` as soon as it is rendered, so only one page image
-    /// exists here at a time; `each` returning `false` stops before the next page. A page that cannot
-    /// be measured or rendered is skipped.
-    pub fn render_page_images(&self, also: &[usize], mut each: impl FnMut(RenderedPage) -> bool) {
+    /// exists here at a time; `each` returning `false` stops before the next page. `go_on` is asked
+    /// before every page, also one that is not rendered (a text page): `false` ends the walk there, so
+    /// a stop does not wait for the next graphics page. A page that cannot be measured or rendered is
+    /// skipped.
+    pub fn render_page_images(&self, also: &[usize], mut go_on: impl FnMut() -> bool, mut each: impl FnMut(RenderedPage) -> bool) {
         for idx in 0..self.page_count() {
+            if !go_on() {
+                return;
+            }
             let wanted = also.contains(&(idx + 1)) || measure_page(&self.doc, idx).is_some_and(|s| s.is_graphics_page());
             let page = if wanted { render_page_jpeg(&self.doc, idx) } else { None };
             if page.is_some_and(|p| !each(p)) {
@@ -268,7 +273,7 @@ mod tests {
     fn handed_on(pdf: &[u8], also: &[usize], stop_after: usize) -> Vec<usize> {
         let r = super::PageRenderer::open(pdf).unwrap();
         let mut got = Vec::new();
-        r.render_page_images(also, |p| {
+        r.render_page_images(also, || true, |p| {
             assert!(p.jpeg.starts_with(&[0xFF, 0xD8]) && p.width > 0 && p.height > 0, "page {} is a JPEG", p.page);
             got.push(p.page);
             got.len() < stop_after
@@ -294,6 +299,26 @@ mod tests {
         assert_eq!(handed_on(&pdf, &all, 1), vec![1]);
         assert_eq!(handed_on(&pdf, &all, 3), vec![1, 2, 3]);
         assert_eq!(handed_on(&pdf, &all, usize::MAX), vec![1, 2, 3, 4]);
+    }
+
+    /// A stop while many text pages follow (none of them rendered): the renderer ends at once, before the next
+    /// graphics page; it asks before every page, not only when it hands one on.
+    #[test]
+    fn a_stop_ends_the_walk_also_over_pages_that_are_not_rendered() {
+        let mut pages = vec![(A4, CHART)];
+        pages.extend(std::iter::repeat_n((A4, ""), 200));
+        pages.push((A4, CHART));
+        let pdf = pdf_with_pages(&pages);
+        let r = super::PageRenderer::open(&pdf).unwrap();
+        let (mut got, mut asked) = (Vec::new(), 0usize);
+        let stopped = std::cell::Cell::new(false);
+        r.render_page_images(&[], || { asked += 1; !stopped.get() }, |p| {
+            got.push(p.page);
+            stopped.set(true); // the stop comes while page 1 is stored
+            true
+        });
+        assert_eq!(got, vec![1], "no page after the stop");
+        assert!(asked <= 2, "asked {asked} times: the walk went on over the text pages");
     }
 
     /// A page of the largest size PDF allows (14,400 pt per side, 20,000 × 20,000 px = 1.6 GB at
@@ -371,7 +396,7 @@ mod tests {
         };
         let expected = vec![1, 2, 3, 4, 6, 9, 13, 15, 17, 19, 21, 22, 23, 25, 27, 32, 39, 40, 41];
         let mut pages = Vec::new();
-        super::PageRenderer::open_owned(bytes).unwrap().render_page_images(&[], |p| {
+        super::PageRenderer::open_owned(bytes).unwrap().render_page_images(&[], || true, |p| {
             pages.push(p);
             true
         });
