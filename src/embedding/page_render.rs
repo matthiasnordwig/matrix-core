@@ -199,7 +199,12 @@ pub struct PageRenderer {
 impl PageRenderer {
     /// Open `pdf`; fails when it cannot be parsed (a panic inside the PDF library included).
     pub fn open(pdf: &[u8]) -> Result<Self> {
-        let doc = guarded(|| Some(PdfDocument::from_bytes(pdf.to_vec())))
+        Self::open_owned(pdf.to_vec())
+    }
+
+    /// [`Self::open`] for bytes the caller hands over (no further copy of a large PDF).
+    pub fn open_owned(pdf: Vec<u8>) -> Result<Self> {
+        let doc = guarded(|| Some(PdfDocument::from_bytes(pdf)))
             .ok_or_else(|| CoreError::Embedding("PDF parser panicked".into()))?
             .map_err(|e| CoreError::Embedding(format!("open PDF: {e}")))?;
         Ok(Self { doc })
