@@ -4,7 +4,10 @@
 //! Per page: 40-dpi raw RGBA render + `extract_chars`/`extract_paths`/
 //! `extract_images` → `page_select::page_stats` → the graphics-page rule; a
 //! graphics page is then rendered again at [`IMAGE_DPI`] as JPEG
-//! ([`JPEG_QUALITY`]). A page that fails (render error, even a panic inside
+//! ([`JPEG_QUALITY`]). [`PageRenderer::render_page_images`] walks the pages in
+//! order and hands each page image on as soon as it is rendered (the caller
+//! stores it before the next one exists; also pages it names, e.g. scans the
+//! rule misses). A page that fails (render error, even a panic inside
 //! the PDF library) is skipped — one broken page never fails the whole PDF.
 //! No render takes more than 1/32 of the device's memory: a page too large for that
 //! ([`max_render_pixels`]) is rendered at a lower resolution ([`dpi_within`]).
@@ -29,7 +32,7 @@ pub const SELECT_DPI: u32 = 40;
 pub const IMAGE_DPI: u32 = 100;
 pub const JPEG_QUALITY: u8 = 80;
 
-/// One graphics page as stored in `page_images`.
+/// One page image as stored in `page_images`.
 #[derive(Debug, Clone)]
 pub struct RenderedPage {
     /// 1-based page number.
@@ -156,7 +159,7 @@ pub fn measure_page(doc: &PdfDocument, idx: usize) -> Option<PageStats> {
 }
 
 /// JPEG render of one page (0-based `idx`) at [`IMAGE_DPI`] (coarser for a huge page, [`dpi_within`]).
-pub fn render_page_jpeg(doc: &PdfDocument, idx: usize) -> Option<RenderedPage> {
+fn render_page_jpeg(doc: &PdfDocument, idx: usize) -> Option<RenderedPage> {
     render_jpeg_within(doc, idx, IMAGE_DPI, JPEG_QUALITY, max_render_pixels())
 }
 
@@ -167,26 +170,6 @@ fn render_jpeg_within(doc: &PdfDocument, idx: usize, dpi: u32, quality: u8, max_
         let img = render_page(doc, idx, &RenderOptions::with_dpi(dpi).as_jpeg(quality)).ok()?;
         Some(RenderedPage { page: idx + 1, width: img.width, height: img.height, jpeg: img.data })
     })
-}
-
-/// 1-based numbers of the graphics pages of an opened PDF.
-pub fn graphics_page_numbers(doc: &PdfDocument) -> Vec<usize> {
-    let pages = guarded(|| doc.page_count().ok()).unwrap_or(0);
-    (0..pages).filter(|&i| measure_page(doc, i).is_some_and(|s| s.is_graphics_page())).map(|i| i + 1).collect()
-}
-
-/// PDF bytes → JPEG renders of its graphics pages, in page order. Fails only
-/// when the PDF cannot be opened at all.
-pub fn graphics_pages(pdf: &[u8]) -> Result<Vec<RenderedPage>> {
-    Ok(graphics_pages_counted(pdf)?.1)
-}
-
-/// [`graphics_pages`] plus the page count pdf_oxide sees — the ingest only
-/// trusts page offsets from `pdf_extract` when both libraries agree on it.
-pub fn graphics_pages_counted(pdf: &[u8]) -> Result<(usize, Vec<RenderedPage>)> {
-    let r = PageRenderer::open(pdf)?;
-    let pages = graphics_page_numbers(&r.doc).into_iter().filter_map(|p| render_page_jpeg(&r.doc, p - 1)).collect();
-    Ok((r.page_count(), pages))
 }
 
 /// An opened PDF whose single pages are rendered on demand (OCR of scanned
@@ -215,6 +198,21 @@ impl PageRenderer {
         guarded(|| self.doc.page_count().ok()).unwrap_or(0)
     }
 
+    /// The page images to store, one at a time in page order: every graphics page plus the 1-based
+    /// `also` pages (scanned pages, stored even when the graphics rule misses them), each as a JPEG
+    /// at [`IMAGE_DPI`]. Each page goes to `each` as soon as it is rendered, so only one page image
+    /// exists here at a time; `each` returning `false` stops before the next page. A page that cannot
+    /// be measured or rendered is skipped.
+    pub fn render_page_images(&self, also: &[usize], mut each: impl FnMut(RenderedPage) -> bool) {
+        for idx in 0..self.page_count() {
+            let wanted = also.contains(&(idx + 1)) || measure_page(&self.doc, idx).is_some_and(|s| s.is_graphics_page());
+            let page = if wanted { render_page_jpeg(&self.doc, idx) } else { None };
+            if page.is_some_and(|p| !each(p)) {
+                return;
+            }
+        }
+    }
+
     /// JPEG of the 1-based `page` at `dpi` (coarser for a huge page, [`dpi_within`]); `None` when
     /// that page cannot be rendered.
     pub fn render_jpeg(&self, page: usize, dpi: u32, quality: u8) -> Option<RenderedPage> {
@@ -224,13 +222,20 @@ impl PageRenderer {
 
 #[cfg(test)]
 mod tests {
-    /// One empty page of `w`×`h` points whose MediaBox starts at (`x0`, `y0`).
-    fn blank_pdf(x0: u32, y0: u32, w: u32, h: u32) -> Vec<u8> {
-        let objs = [
+    /// A PDF with one page per entry: its MediaBox `[x0 y0 x1 y1]` and its content stream ("" = blank).
+    fn pdf_with_pages(pages: &[([u32; 4], &str)]) -> Vec<u8> {
+        let kids: Vec<String> = (0..pages.len()).map(|i| format!("{} 0 R", 3 + 2 * i)).collect();
+        let mut objs = vec![
             "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
-            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
-            format!("<< /Type /Page /Parent 2 0 R /MediaBox [{x0} {y0} {} {}] /Resources << >> >>", x0 + w, y0 + h),
+            format!("<< /Type /Pages /Kids [{}] /Count {} >>", kids.join(" "), pages.len()),
         ];
+        for (i, ([x0, y0, x1, y1], content)) in pages.iter().enumerate() {
+            objs.push(format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [{x0} {y0} {x1} {y1}] /Contents {} 0 R /Resources << >> >>",
+                4 + 2 * i
+            ));
+            objs.push(format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len() + 1));
+        }
         let mut pdf = b"%PDF-1.4\n".to_vec();
         let mut offsets = Vec::new();
         for (i, o) in objs.iter().enumerate() {
@@ -246,6 +251,49 @@ mod tests {
             format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes(),
         );
         pdf
+    }
+
+    /// One empty page of `w`×`h` points whose MediaBox starts at (`x0`, `y0`).
+    fn blank_pdf(x0: u32, y0: u32, w: u32, h: u32) -> Vec<u8> {
+        pdf_with_pages(&[([x0, y0, x0 + w, y0 + h], "")])
+    }
+
+    const A4: [u32; 4] = [0, 0, 595, 842];
+    /// A page that is mostly a dark filled area: the graphics rule selects it.
+    const CHART: &str = "0 0 0 rg 50 50 400 600 re f";
+    /// A page without a size: it cannot be rendered.
+    const BROKEN: [u32; 4] = [0, 0, 0, 0];
+
+    /// Page numbers `render_page_images` hands on for `also`, stopping after `stop_after` pages.
+    fn handed_on(pdf: &[u8], also: &[usize], stop_after: usize) -> Vec<usize> {
+        let r = super::PageRenderer::open(pdf).unwrap();
+        let mut got = Vec::new();
+        r.render_page_images(also, |p| {
+            assert!(p.jpeg.starts_with(&[0xFF, 0xD8]) && p.width > 0 && p.height > 0, "page {} is a JPEG", p.page);
+            got.push(p.page);
+            got.len() < stop_after
+        });
+        got
+    }
+
+    /// Graphics pages come by the rule, named (scanned) pages also when the rule misses them, all in
+    /// page order whatever order they are named in; a page that cannot be rendered is skipped.
+    #[test]
+    fn page_images_come_in_page_order_with_the_named_pages_and_without_broken_ones() {
+        let pdf = pdf_with_pages(&[(A4, ""), (A4, CHART), (BROKEN, ""), (A4, ""), (A4, CHART), (A4, "")]);
+        assert_eq!(handed_on(&pdf, &[], usize::MAX), vec![2, 5], "graphics rule only");
+        assert_eq!(handed_on(&pdf, &[6, 3, 1, 2], usize::MAX), vec![1, 2, 5, 6], "scans 1 and 6 added, broken 3 skipped");
+        assert_eq!(handed_on(&pdf, &[0, 99], usize::MAX), vec![2, 5], "numbers outside the document are ignored");
+    }
+
+    /// The receiver says stop: no further page is rendered or handed on.
+    #[test]
+    fn page_images_stop_when_the_receiver_says_so() {
+        let pdf = pdf_with_pages(&[(A4, ""), (A4, CHART), (A4, ""), (A4, CHART)]);
+        let all = [1, 2, 3, 4];
+        assert_eq!(handed_on(&pdf, &all, 1), vec![1]);
+        assert_eq!(handed_on(&pdf, &all, 3), vec![1, 2, 3]);
+        assert_eq!(handed_on(&pdf, &all, usize::MAX), vec![1, 2, 3, 4]);
     }
 
     /// A page of the largest size PDF allows (14,400 pt per side, 20,000 × 20,000 px = 1.6 GB at
@@ -322,9 +370,11 @@ mod tests {
             return;
         };
         let expected = vec![1, 2, 3, 4, 6, 9, 13, 15, 17, 19, 21, 22, 23, 25, 27, 32, 39, 40, 41];
-        let doc = pdf_oxide::PdfDocument::from_bytes(bytes.clone()).unwrap();
-        assert_eq!(super::graphics_page_numbers(&doc), expected);
-        let pages = super::graphics_pages(&bytes).unwrap();
+        let mut pages = Vec::new();
+        super::PageRenderer::open_owned(bytes).unwrap().render_page_images(&[], |p| {
+            pages.push(p);
+            true
+        });
         assert_eq!(pages.iter().map(|p| p.page).collect::<Vec<_>>(), expected);
         assert!(pages.iter().all(|p| p.jpeg.starts_with(&[0xFF, 0xD8]) && p.width > 500 && p.height > 500));
     }
