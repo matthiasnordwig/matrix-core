@@ -21,6 +21,7 @@
 //! added again), `evidence_restore.rs` (from an old backup).
 mod profiles;
 mod nodes;
+mod merge;
 mod edges;
 mod communities;
 mod lifecycle;

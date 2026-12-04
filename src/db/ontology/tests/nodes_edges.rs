@@ -109,6 +109,43 @@ fn merge_ontology_nodes_rewires_edges_and_drops_duplicate() {
     assert!(nodes.iter().all(|n| n.id != dup.id));
 }
 
+/// Regression: an edge of the dropped node that collapses into the winner's edge took its open review and the quote of
+/// its evidence with it, while the questioned evidence itself moved on — the doubt vanished from the review list unseen. The review
+/// moves to the edge that stays, on both sides (as source and as target).
+#[test]
+fn merge_keeps_the_open_reviews_of_collapsed_edges() {
+    let db = db();
+    let (ctx, chunk_id) = seed_context_with_chunk(&db, "CtxReview");
+    let keep = node(&db, ctx, "OpenAI", "ORG");
+    let dup = node(&db, ctx, "Open AI", "ORG");
+    let other = node(&db, ctx, "Sam Altman", "PERSON");
+    let kept_out = edge(&db, ctx, chunk_id, keep.id, other.id, "FOUNDED_BY");
+    let dup_out = db
+        .create_ontology_edge(&NewOntologyEdge {
+            context_id: ctx,
+            source_id: dup.id,
+            target_id: other.id,
+            relation_type: "FOUNDED_BY".into(),
+            chunk_id,
+            evidence: Some("founded by Sam Altman".into()),
+        })
+        .unwrap();
+    let kept_in = edge(&db, ctx, chunk_id, other.id, keep.id, "WORKS_AT");
+    let dup_in = edge(&db, ctx, chunk_id, other.id, dup.id, "WORKS_AT");
+    db.insert_ontology_edge_review(ctx, dup_out.id, Some(chunk_id), "FOUNDED_BY", Some("not founded by"), "negation").unwrap();
+    db.insert_ontology_edge_review(ctx, dup_in.id, Some(chunk_id), "WORKS_AT", Some("never worked at"), "negation").unwrap();
+
+    db.merge_ontology_nodes(&[(keep.id, dup.id)]).unwrap();
+    let mut edges: Vec<i64> = db.list_ontology_edge_reviews(ctx).unwrap().iter().map(|r| r.edge_id).collect();
+    edges.sort();
+    assert_eq!(edges, vec![kept_out.id, kept_in.id], "both doubts still listed, at the edges that stayed");
+    let quote: Option<String> = db
+        .conn
+        .query_row("SELECT evidence FROM ontology_edge_chunks WHERE edge_id = ?1 AND chunk_id = ?2", [kept_out.id, chunk_id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(quote.as_deref(), Some("founded by Sam Altman"), "the quote of the collapsed edge fills the missing one");
+}
+
 #[test]
 fn get_ontology_node_single_fetch_matches_list_shape() {
     let db = db();
