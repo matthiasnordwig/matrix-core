@@ -61,11 +61,14 @@ impl Database {
             .ok_or_else(|| CoreError::NotFound(format!("llm_endpoint_pool {id}")))
     }
 
+    /// Deletes the group. Collections that use it for the graph lose that choice:
+    /// `contexts.ontology_pool_id` (schema_v32) has no `ON DELETE SET NULL` (unlike
+    /// `ontology_extract_pool_id`), so it is cleared here — otherwise such a group could not be deleted.
     pub fn delete_pool(&self, id: i64) -> Result<bool> {
-        Ok(self
-            .conn
-            .execute("DELETE FROM llm_endpoint_pools WHERE id = ?1", [id])?
-            > 0)
+        self.in_savepoint("delete_pool", || {
+            self.conn.execute("UPDATE contexts SET ontology_pool_id = NULL WHERE ontology_pool_id = ?1", [id])?;
+            Ok(self.conn.execute("DELETE FROM llm_endpoint_pools WHERE id = ?1", [id])? > 0)
+        })
     }
 
     /// Members of a pool, in the order they were assigned via `set_pool_members`.

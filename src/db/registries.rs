@@ -440,10 +440,13 @@ impl Database {
         Ok(())
     }
 
+    /// Deletes the endpoint. Collections that name it lose that choice: `contexts.fallback_llm_id`
+    /// (schema_v22) has no `ON DELETE SET NULL` like the other model columns, so it is cleared here —
+    /// otherwise an endpoint chosen as a collection's backup model could not be deleted at all.
     pub fn delete_llm_endpoint(&self, id: i64) -> Result<bool> {
-        Ok(self
-            .conn
-            .execute("DELETE FROM llm_endpoints WHERE id = ?1", [id])?
-            > 0)
+        self.in_savepoint("delete_llm_endpoint", || {
+            self.conn.execute("UPDATE contexts SET fallback_llm_id = NULL WHERE fallback_llm_id = ?1", [id])?;
+            Ok(self.conn.execute("DELETE FROM llm_endpoints WHERE id = ?1", [id])? > 0)
+        })
     }
 }

@@ -306,6 +306,29 @@ fn delete_llm_endpoint_cascades_out_of_pools() {
     assert_eq!(members.iter().map(|e| e.id).collect::<Vec<_>>(), vec![b]);
 }
 
+/// A collection that names the endpoint as its backup model (or the group for the graph) must not
+/// keep the endpoint from being deleted: the choice falls back to "none", like every other model
+/// choice of a collection (`llm_id`, `image_llm_id`, … are `ON DELETE SET NULL`).
+#[test]
+fn deleting_an_endpoint_or_group_a_collection_uses_clears_the_choice() {
+    let db = db();
+    let a = seed_endpoint(&db, "a", "ollama");
+    let pool = db.create_pool(&NewLlmEndpointPool { name: "Pool".into(), members: vec![] }).unwrap();
+    let ctx = db
+        .create_context(&NewContext {
+            name: "c".into(),
+            fallback_llm_id: Some(a),
+            ontology_pool_id: Some(pool.id),
+            ..Default::default()
+        })
+        .unwrap();
+
+    assert!(db.delete_llm_endpoint(a).unwrap(), "backup model of a collection");
+    assert!(db.delete_pool(pool.id).unwrap(), "graph group of a collection");
+    let after = db.context(ctx.id).unwrap().unwrap();
+    assert_eq!((after.fallback_llm_id, after.ontology_pool_id), (None, None));
+}
+
 // --- reasoning_effort_lists -------------------------------------------------
 
 #[test]
