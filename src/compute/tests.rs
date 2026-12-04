@@ -203,30 +203,52 @@ fn whisper_device_follows_the_rule_on_made_up_machines() {
     }
 }
 
-/// The image encoder (ONNX): the graphics unit only through DirectML (a Windows build), with a
-/// display adapter that has its driver, and for an encoder file prepared for DirectML.
+/// The image encoder's choice after measuring its first image: from made-up rates and cosines,
+/// never from the kind of device.
 #[test]
-fn image_encoder_unit_in_every_constellation() {
-    use crate::compute::driver::Adapter;
-    let card = |name: &str, vendor_id| Adapter { name: name.into(), vendor_id };
-    let nvidia = [card("NVIDIA GeForce RTX 4070", 0x10DE)];
-    let amd = [card("AMD Radeon RX 7900 XTX", 0x1002)];
-    let intel_igpu = [card("Intel(R) UHD Graphics 770", 0x8086)];
-    let no_driver = [card("Microsoft Basic Display Adapter", 0x10DE)];
-    let virtual_only = [card("Microsoft Hyper-V Video", 0x1414)];
-    let cases: [(&str, bool, &[Adapter], bool, Unit); 10] = [
-        ("Windows, NVIDIA card, prepared file", true, &nvidia, true, Unit::Gpu),
-        ("Windows, AMD card, prepared file", true, &amd, true, Unit::Gpu),
-        ("Windows, integrated Intel graphics", true, &intel_igpu, true, Unit::Gpu),
-        ("Windows, card without its driver", true, &no_driver, true, Unit::Cpu),
-        ("Windows in a virtual machine", true, &virtual_only, true, Unit::Cpu),
-        ("Windows without any display adapter", true, &[], true, Unit::Cpu),
-        ("Windows, unknown encoder file", true, &amd, false, Unit::Cpu),
-        ("Mac (CoreML measured never faster)", false, &[], true, Unit::Cpu),
-        ("iPhone", false, &[], false, Unit::Cpu),
-        ("Linux with an AMD card (no DirectML)", false, &amd, true, Unit::Cpu),
+fn image_encoder_keeps_the_fastest_way_that_computes_the_same() {
+    let t = |adapter, ms, cosine| GraphicsTry { adapter, ms, cosine };
+    let cases: [(&str, f64, Vec<GraphicsTry>, Option<u32>); 8] = [
+        ("one adapter, 3.5x faster, same output", 600.0, vec![t(0, Some(170.0), 0.9999999)], Some(0)),
+        ("one adapter, slower than the CPU", 600.0, vec![t(0, Some(900.0), 1.0)], None),
+        ("faster, but only a little (noise)", 600.0, vec![t(0, Some(550.0), 1.0)], None),
+        ("faster, but different output", 600.0, vec![t(0, Some(100.0), 0.99)], None),
+        ("its run failed", 600.0, vec![t(0, None, 0.0)], None),
+        ("two adapters: the faster one", 600.0, vec![t(0, Some(400.0), 1.0), t(1, Some(150.0), 1.0)], Some(1)),
+        ("two adapters: the faster one deviates", 600.0, vec![t(0, Some(400.0), 1.0), t(1, Some(150.0), 0.98)], Some(0)),
+        ("no adapter to try", 600.0, vec![], None),
     ];
-    for (what, directml, adapters, prepared, want) in cases {
-        assert_eq!(vision_encoder_unit(directml, adapters, prepared), want, "{what}");
+    for (what, cpu, tries, want) in cases {
+        let (got, reason) = pick_graphics(cpu, &tries);
+        assert_eq!(got, want, "{what}: {reason}");
+        assert!(!reason.is_empty());
     }
+}
+
+#[test]
+fn one_failure_keeps_nothing_three_in_a_row_keep_the_cpu() {
+    // Regression: a single failure (graphics memory taken by a game) kept the CPU for good.
+    assert_eq!(after_failure(0), (1, false));
+    assert_eq!(after_failure(1), (2, false));
+    assert_eq!(after_failure(2), (3, true));
+    assert_eq!(after_failure(u32::MAX), (u32::MAX, true));
+}
+
+/// Which DirectML adapters the image encoder tries: real ones with a driver, only in a DirectML
+/// build and only for an encoder file prepared for it.
+#[test]
+fn image_encoder_tries_only_real_adapters() {
+    use crate::compute::dxgi::{candidates, DxgiAdapter};
+    let a = |index, name: &str, vendor_id, software| DxgiAdapter { index, name: name.into(), vendor_id, software, memory: 0, driver: String::new() };
+    let all = [
+        a(0, "Intel(R) UHD Graphics 770", 0x8086, false),
+        a(1, "NVIDIA GeForce RTX 4070 Laptop GPU", 0x10DE, false),
+        a(2, "Microsoft Basic Render Driver", 0x1414, true),
+        a(3, "Microsoft Hyper-V Video", 0x1414, false),
+    ];
+    let idx = |v: Vec<DxgiAdapter>| v.iter().map(|x| x.index).collect::<Vec<_>>();
+    assert_eq!(idx(candidates(true, true, &all)), [0, 1], "both real adapters are measured, with their own index");
+    assert_eq!(idx(candidates(true, false, &all)), Vec::<u32>::new(), "unknown encoder file");
+    assert_eq!(idx(candidates(false, true, &all)), Vec::<u32>::new(), "no DirectML (Mac, iPhone, Linux)");
+    assert_eq!(idx(candidates(true, true, &all[2..])), Vec::<u32>::new(), "software and virtual adapters only");
 }

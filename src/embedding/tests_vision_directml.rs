@@ -27,21 +27,38 @@ fn temp_dir(name: &str) -> PathBuf {
 }
 
 #[test]
-fn an_unknown_file_is_never_prepared() {
+fn an_unknown_file_is_never_prepared_and_says_why() {
     assert_eq!(prepared_bytes(b"not the known encoder"), None);
     let dir = temp_dir("unknown");
     let encoder = dir.join("vision_encoder_q4.onnx");
     std::fs::write(&encoder, b"some other encoder").unwrap();
-    assert_eq!(prepared_file(&encoder), None);
+    let why = prepared_file(&encoder).unwrap_err();
+    assert!(why.contains("checksum") && why.contains(&sha256(b"some other encoder")), "{why}");
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing written beside it");
-    let (path, unit) = encoder_here(&encoder.to_string_lossy());
-    assert_eq!((path.as_str(), unit), (&*encoder.to_string_lossy(), crate::compute::Unit::Cpu), "stays on today's way");
     std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
 fn a_missing_file_is_not_prepared() {
-    assert_eq!(prepared_file(Path::new("/nonexistent/vision_encoder_q4.onnx")), None);
+    assert!(prepared_file(Path::new("/nonexistent/vision_encoder_q4.onnx")).unwrap_err().contains("cannot be read"));
+}
+
+#[test]
+fn two_processes_never_share_a_temp_file() {
+    let target = Path::new("/m/directml-vision_encoder_q4.onnx");
+    let tmp = temp_name(target);
+    assert_ne!(tmp, target);
+    assert!(tmp.to_string_lossy().contains(&format!(".{}.", std::process::id())), "{tmp:?}");
+    assert_eq!(tmp.parent(), target.parent(), "same folder, so the rename stays on one volume");
+}
+
+#[test]
+fn without_a_directml_adapter_the_plan_is_the_cpu_and_reads_nothing() {
+    if cfg!(windows) {
+        return; // the PC has adapters; covered by the real tests there
+    }
+    let p = plan("/nonexistent/vision_encoder_q4.onnx");
+    assert_eq!(p, Plan { cpu_path: "/nonexistent/vision_encoder_q4.onnx".into(), graphics_path: None, adapters: vec![], hint: None });
 }
 
 #[test]
@@ -76,6 +93,18 @@ fn real_encoder_is_prepared_and_no_target_shape_holds_a_zero() {
     let prepared = prepared_bytes(&source).expect("known file");
     assert_eq!(prepared, switched);
     assert!(graph(&prepared).unwrap().nodes.iter().filter(|n| n.op_type == "Reshape").all(|n| n.int("allowzero").is_none_or(|a| a.value == 0)));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("readonly");
+        std::fs::copy(&path, dir.join("vision_encoder_q4.onnx")).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let why = prepared_file(&dir.join("vision_encoder_q4.onnx")).unwrap_err();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(why.contains("cannot be written"), "{why}");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temp file left behind");
+        std::fs::remove_dir_all(&dir).ok();
+    }
     let patches = max_patches(APP_SOFT_TOKENS, POOL) as i64;
     for batch in [1, 2, 16] {
         let shapes = HashMap::from([("pixel_values", vec![batch, patches, 768]), ("pixel_position_ids", vec![batch, patches, 2])]);
@@ -89,9 +118,10 @@ fn real_encoder_is_prepared_and_no_target_shape_holds_a_zero() {
 
 #[cfg(feature = "pdf-render")]
 mod real_vectors {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use super::*;
+    use crate::embedding::vision_way::{Events, Start, VisionEvent};
     use crate::compute::Unit;
     use crate::embedding::onnx::OrtEmbedder;
     use crate::embedding::vision::OrtImageEmbedder;
@@ -150,12 +180,18 @@ mod real_vectors {
         }
     }
 
-    /// Today's way (original file, CPU) against the app's way here (`with_text`: DirectML with the
-    /// prepared file under Windows with a card, else the CPU), and the prepared file on the CPU. Stored
-    /// page vectors stay valid when both agree.
+    fn collect() -> (Events, Arc<Mutex<Vec<VisionEvent>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s = seen.clone();
+        (Arc::new(move |e| s.lock().unwrap().push(e)), seen)
+    }
+
+    /// Today's way (original file, CPU) against the app's way here: the plan measured on the first
+    /// image (under Windows with a graphics card DirectML with the prepared file, else the CPU), and
+    /// the prepared file on the CPU. Stored page vectors stay valid when they agree.
     #[test]
     #[ignore]
-    fn real_encoder_gives_the_same_vectors_on_the_chosen_unit() {
+    fn real_encoder_gives_the_same_vectors_on_the_measured_way() {
         let Some(installed) = real_encoder() else { return };
         let text = Arc::new(OrtEmbedder::load(&model(installed.parent().unwrap())).unwrap());
         let path = copy_of(&installed);
@@ -169,31 +205,58 @@ mod real_vectors {
         let prepared_cpu = OrtImageEmbedder::with_text_on(text.clone(), &prepared.to_string_lossy(), Unit::Cpu).unwrap().with_max_soft_tokens(APP_SOFT_TOKENS);
         assert_same(&reference, &vectors(&prepared_cpu, &pages), 0.99999, "prepared file on the CPU");
 
-        let app = OrtImageEmbedder::with_text(text, &original).unwrap().with_max_soft_tokens(APP_SOFT_TOKENS);
-        let usable = crate::compute::driver::system_adapters().iter().any(crate::compute::driver::has_driver);
-        if cfg!(windows) && usable {
-            assert_eq!(app.vision_unit(), Unit::Gpu, "Windows with a graphics card: DirectML");
-        } else {
-            assert_eq!(app.vision_unit(), Unit::Cpu);
-        }
+        let plan = plan(&original);
+        eprintln!("plan: {plan:?}");
+        let measured = !plan.adapters.is_empty();
+        let (events, seen) = collect();
+        let app = OrtImageEmbedder::with_plan(text, plan, Start::Measure, Some(events)).unwrap().with_max_soft_tokens(APP_SOFT_TOKENS);
         assert_same(&reference, &vectors(&app, &pages), 0.9999, &format!("app's way ({:?})", app.vision_unit()));
+        let seen = seen.lock().unwrap();
+        eprintln!("events: {seen:?}");
+        if measured {
+            assert!(matches!(seen.first(), Some(VisionEvent::Chosen { .. })), "the first image measures");
+        } else {
+            assert!(seen.is_empty() && app.vision_unit() == Unit::Cpu);
+        }
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     /// A graphics session that fails while running (here: the original file on DirectML, which stops
-    /// at its Reshape steps) gives the image to the CPU with the original file, and stays there.
+    /// at its Reshape steps) gives each image to the CPU; only three failures in a row keep the CPU.
     #[cfg(windows)]
     #[test]
     #[ignore]
-    fn a_failing_graphics_run_falls_back_to_the_cpu() {
+    fn failing_graphics_runs_go_to_the_cpu_and_only_three_keep_it() {
         let Some(path) = real_encoder() else { return };
         let original = path.to_string_lossy().into_owned();
         let text = Arc::new(OrtEmbedder::load(&model(path.parent().unwrap())).unwrap());
         let pages = pages();
         let cpu = OrtImageEmbedder::with_text_on(text.clone(), &original, Unit::Cpu).unwrap().with_max_soft_tokens(APP_SOFT_TOKENS);
-        let failing = OrtImageEmbedder::on(text, &original, Unit::Gpu, Some(&original)).unwrap().with_max_soft_tokens(APP_SOFT_TOKENS);
-        assert_eq!(failing.vision_unit(), Unit::Gpu);
-        assert_same(&vectors(&cpu, &pages[..2]), &vectors(&failing, &pages[..2]), 0.99999, "after the fallback");
-        assert_eq!(failing.vision_unit(), Unit::Cpu);
+        let failing = OrtImageEmbedder::with_text_on(text, &original, Unit::Gpu).unwrap().with_max_soft_tokens(APP_SOFT_TOKENS);
+        let reference = vectors(&cpu, &pages[..3]);
+        for (i, page) in pages[..3].iter().enumerate() {
+            let v = failing.embed_image_bytes(page).unwrap();
+            assert_same(&reference[i..=i], &[v], 0.99999, "on the CPU after a failure");
+            let want = if i < 2 { Unit::Gpu } else { Unit::Cpu };
+            assert_eq!(failing.vision_unit(), want, "after {} failures", i + 1);
+        }
+    }
+
+    /// A kept adapter whose session does not load (here: no adapter 99) leaves the load on the CPU
+    /// and says so.
+    #[test]
+    #[ignore]
+    fn a_graphics_session_that_does_not_load_falls_back_to_the_cpu() {
+        let Some(path) = real_encoder() else { return };
+        let original = path.to_string_lossy().into_owned();
+        let text = Arc::new(OrtEmbedder::load(&model(path.parent().unwrap())).unwrap());
+        let pages = pages();
+        let cpu = OrtImageEmbedder::with_text_on(text.clone(), &original, Unit::Cpu).unwrap().with_max_soft_tokens(APP_SOFT_TOKENS);
+        let plan = Plan { cpu_path: original.clone(), graphics_path: Some(original.clone()), adapters: vec![], hint: None };
+        let (events, seen) = collect();
+        let e = OrtImageEmbedder::with_plan(text, plan, Start::Graphics { adapter: 99, failures: 0 }, Some(events)).unwrap().with_max_soft_tokens(APP_SOFT_TOKENS);
+        assert_eq!(e.vision_unit(), Unit::Cpu);
+        assert!(matches!(&seen.lock().unwrap()[..], [VisionEvent::GraphicsFailed { adapter: Some(99), failures: 1, cpu_from_now: false, .. }]));
+        assert_same(&vectors(&cpu, &pages[..1]), &vectors(&e, &pages[..1]), 0.99999, "after the failed load");
     }
 }

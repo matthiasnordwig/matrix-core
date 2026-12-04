@@ -43,6 +43,9 @@ pub mod vision;
 /// The image encoder prepared for DirectML (known file only); reads it with `onnx_proto`.
 #[cfg(feature = "onnx")]
 pub mod vision_directml;
+/// Where the image encoder runs: measured on the first image, fallback to the CPU.
+#[cfg(feature = "onnx")]
+pub mod vision_way;
 /// Minimal reader for ONNX model files (graph nodes, attributes, int64 initializers), pure.
 pub mod onnx_proto;
 

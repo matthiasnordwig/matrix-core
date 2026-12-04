@@ -17,7 +17,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 #                       (iOS device build: set ORT_LIB_LOCATION to the static lib).
 #   * `onnx-download` — host/dev convenience: fetch a prebuilt ONNX Runtime
 #                       (pyke CDN, ONNX Runtime 1.28; rustls for the build-time fetch).
-onnx = ["dep:ort", "dep:tokenizers", "dep:ndarray", "dep:image", "dep:sha2"]
+onnx = ["dep:ort", "dep:tokenizers", "dep:ndarray", "dep:image", "dep:sha2", "dep:windows"]
 onnx-download = ["onnx", "ort/download-binaries", "ort/tls-rustls"]
 # Render PDF pages to images (pdf_oxide + tiny-skia, pure Rust): graphics-page
 # selection + JPEG page images (`embedding/page_render.rs`), used by the app's
@@ -77,6 +77,8 @@ llama-cpp-2 = { version = "0.1.146", optional = true, default-features = false }
 # The graphics unit for ONNX models (`embedding/onnx_ep.rs`): DirectML, part of the ONNX Runtime `ort` downloads.
 ort = { version = "=2.0.0-rc.13", optional = true, default-features = false, features = ["std", "ndarray", "directml"] }
 windows-sys = { version = "0.61", features = ["Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Performance", "Win32_Devices_DeviceAndDriverInstallation"] }
+# DXGI adapters for DirectML's device id (`compute/dxgi.rs`, the image encoder); COM, which windows-sys leaves out.
+windows = { version = "0.62", optional = true, features = ["Win32_Graphics_Dxgi", "Win32_Foundation"] }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 # Memory queries of `device_memory.rs` (sysctl, host_statistics64, os_proc_available_memory).

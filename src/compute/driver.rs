@@ -15,9 +15,9 @@
 //! (ASPEED, Matrox) never count: no driver would give them Vulkan. A maker not in the list gets the
 //! notice without a link ([`driver_page`] `None`).
 //!
-//! [`system_adapters`] reads the present display devices through SetupAPI (Windows, every build);
-//! elsewhere it is empty: Apple runs on Metal, and the Linux build has no llama.cpp at all. [`has_driver`] (an adapter with its driver) also decides whether the image
-//! encoder goes to DirectML (`super::vision_encoder_unit`).
+//! [`system_adapters`] reads the present display devices through SetupAPI (Windows with
+//! `gguf-vulkan`); elsewhere it is empty: Apple runs on Metal, and the Linux build has no
+//! llama.cpp at all.
 
 use serde::Serialize;
 
@@ -72,17 +72,6 @@ pub fn vendor(vendor_id: u16) -> Option<Vendor> {
     }
 }
 
-/// A physical display adapter with its graphics driver: a maker [`vendor`] knows (no virtual or
-/// server display chip) and a name of its own (without the driver Windows names it "Microsoft
-/// Basic Display Adapter").
-pub fn has_driver(a: &Adapter) -> bool {
-    vendor(a.vendor_id).is_some() && !generic_name(&a.name)
-}
-
-fn generic_name(name: &str) -> bool {
-    name.trim().is_empty() || name.starts_with("Microsoft ")
-}
-
 /// The maker's official driver page (checked to answer 200).
 pub fn driver_page(vendor: Vendor) -> Option<&'static str> {
     match vendor {
@@ -108,23 +97,23 @@ pub fn notice(local_chat: bool, adapters: &[Adapter], backend_gpus: impl FnOnce(
     if !backend_gpus().is_empty() {
         return None;
     }
-    let generic = generic_name(&adapter.name);
+    let generic = adapter.name.trim().is_empty() || adapter.name.starts_with("Microsoft ");
     Some(DriverNotice { gpu: (!generic).then(|| adapter.name.trim().to_string()), vendor, driver_url: driver_page(vendor) })
 }
 
-/// The display devices present now (Windows, SetupAPI); empty elsewhere.
+/// The display devices present now (Windows with `gguf-vulkan`, SetupAPI); empty elsewhere.
 pub fn system_adapters() -> Vec<Adapter> {
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "gguf-vulkan"))]
     {
         windows_adapters::list()
     }
-    #[cfg(not(windows))]
+    #[cfg(not(all(windows, feature = "gguf-vulkan")))]
     {
         Vec::new()
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "gguf-vulkan"))]
 mod windows_adapters {
     use super::{pci_vendor, Adapter};
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{

@@ -14,11 +14,9 @@
 //! shared through an `Arc` so an image and its text queries use ONE session
 //! ([`OrtImageEmbedder::with_text`] takes the app's cached text embedder
 //! instead of loading the ~1 GB model a second time). Where the vision session
-//! runs: [`OrtImageEmbedder::with_text`] asks `vision_directml::encoder_here` —
-//! under Windows with a graphics card DirectML with the encoder file prepared for
-//! it (3.5x the CPU, same vectors), everywhere else the CPU (CoreML was never
-//! faster; `handbuch/core.md` "Rechenweg"). Fails a graphics run, that image and
-//! every later one go to the CPU with the original file.
+//! runs (CPU, or a DirectML adapter measured on the first image, with fallback
+//! to the CPU): `vision_way.rs`; the app starts it with [`OrtImageEmbedder::with_plan`]
+//! (plan `vision_directml::plan`, kept choice services `compute_choice.rs`).
 
 use std::sync::{Arc, Mutex};
 
@@ -29,54 +27,43 @@ use ort::session::Session;
 use ort::value::Tensor;
 
 use super::onnx::OrtEmbedder;
+use super::vision_directml::Plan;
+use super::vision_way::{Events, Start, Ways};
 use super::vision_prep::{image_prompt, max_patches, pad_to, patchify, positions, target_size, MAX_SOFT_TOKENS, PATCH, POOL};
 use crate::compute::Unit;
 use crate::db::models::EmbeddingModel;
 use crate::{CoreError, Result};
 
-/// The encoder's session, its unit and — on the graphics unit — the original file for the CPU.
-struct Vision {
-    session: Session,
-    unit: Unit,
-    cpu_fallback: Option<String>,
-}
-
 pub struct OrtImageEmbedder {
-    vision: Mutex<Vision>,
+    vision: Mutex<Ways>,
     text: Arc<OrtEmbedder>,
     max_soft_tokens: usize,
 }
 
 impl OrtImageEmbedder {
     /// `model` describes the text model (as for `OrtEmbedder::load`);
-    /// `vision_model_path` is the matching `vision_encoder*.onnx`.
+    /// `vision_model_path` is the matching `vision_encoder*.onnx`, on the CPU.
     pub fn load(model: &EmbeddingModel, vision_model_path: &str) -> Result<Self> {
-        Self::with_text(Arc::new(OrtEmbedder::load(model)?), vision_model_path)
+        Self::with_text_on(Arc::new(OrtEmbedder::load(model)?), vision_model_path, Unit::Cpu)
     }
 
-    /// Like [`Self::load`], but on an already loaded text embedder of the same
-    /// model (shared session, no second copy of the text model in memory). The
-    /// encoder runs where `vision_directml::encoder_here` decides.
-    pub fn with_text(text: Arc<OrtEmbedder>, vision_model_path: &str) -> Result<Self> {
-        let (path, unit) = super::vision_directml::encoder_here(vision_model_path);
-        Self::on(text, &path, unit, (unit == Unit::Gpu).then_some(vision_model_path))
-    }
-
-    /// Like [`Self::with_text`], the vision encoder `vision_model_path` on `unit` (`onnx_ep::session_on`).
-    pub fn with_text_on(text: Arc<OrtEmbedder>, vision_model_path: &str, unit: Unit) -> Result<Self> {
-        Self::on(text, vision_model_path, unit, None)
-    }
-
-    /// The encoder `path` on `unit`; a failing run goes on with `cpu_fallback` (a file) on the CPU.
-    pub fn on(text: Arc<OrtEmbedder>, path: &str, unit: Unit, cpu_fallback: Option<&str>) -> Result<Self> {
-        let session = super::onnx_ep::session_on(unit)?.commit_from_file(path)?;
-        let vision = Vision { session, unit, cpu_fallback: cpu_fallback.map(str::to_string) };
+    /// On an already loaded text embedder of the same model (shared session, no
+    /// second copy of the text model in memory), the encoder's ways from `plan`
+    /// started as `start` (`vision_way.rs`); `events` get every choice and failure.
+    pub fn with_plan(text: Arc<OrtEmbedder>, plan: Plan, start: Start, events: Option<Events>) -> Result<Self> {
+        let vision = Ways::new(plan, start, events)?;
         Ok(Self { vision: Mutex::new(vision), text, max_soft_tokens: MAX_SOFT_TOKENS })
     }
 
-    /// Where the encoder runs now (the CPU after a failed graphics run).
+    /// The encoder `vision_model_path` on `unit` (`onnx_ep::session_on`; the measuring tools).
+    pub fn with_text_on(text: Arc<OrtEmbedder>, vision_model_path: &str, unit: Unit) -> Result<Self> {
+        let vision = Ways::fixed(vision_model_path, unit)?;
+        Ok(Self { vision: Mutex::new(vision), text, max_soft_tokens: MAX_SOFT_TOKENS })
+    }
+
+    /// Where the encoder runs now.
     pub fn vision_unit(&self) -> Unit {
-        self.vision.lock().map(|v| v.unit).unwrap_or(Unit::Cpu)
+        self.vision.lock().map(|v| v.unit()).unwrap_or(Unit::Cpu)
     }
 
     /// Image-token budget per image (default `MAX_SOFT_TOKENS`); fewer tokens
@@ -128,22 +115,11 @@ impl OrtImageEmbedder {
             let (n, d) = (shape[0] as usize, shape[1] as usize);
             Array2::from_shape_vec((n, d), data.to_vec()).map_err(|e| CoreError::Embedding(e.to_string()))
         };
-        let features = {
-            let mut vision = self
-                .vision
-                .lock()
-                .map_err(|_| CoreError::Embedding("vision session lock poisoned".into()))?;
-            match run(&mut vision.session) {
-                Ok(f) => f,
-                Err(e) => {
-                    let Some(original) = vision.cpu_fallback.take() else { return Err(e) };
-                    eprintln!("image encoder on the graphics unit failed ({e}); on the CPU from now on");
-                    vision.session = super::onnx_ep::session_on(Unit::Cpu)?.commit_from_file(&original)?;
-                    vision.unit = Unit::Cpu;
-                    run(&mut vision.session)?
-                }
-            }
-        };
+        let features = self
+            .vision
+            .lock()
+            .map_err(|_| CoreError::Embedding("vision session lock poisoned".into()))?
+            .encode(&run)?;
         if features.nrows() != soft {
             return Err(CoreError::Embedding(format!(
                 "vision encoder returned {} soft tokens, expected {soft}",

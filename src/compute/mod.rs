@@ -8,7 +8,8 @@
 //!    context fits on: graphics unit. Everything else (an integrated graphics unit, part of the
 //!    layers only): a quick test. The ONNX models (search model, ONNX reranker, PaddleOCR) stay on
 //!    the CPU, measured against the graphics unit with `embedding/onnx_ep.rs` (`handbuch/core.md`
-//!    "Rechenweg"); the image encoder goes to DirectML under Windows ([`vision_encoder_unit`]).
+//!    "Rechenweg"). The image encoder measures its ways on its first image ([`pick_graphics`] over
+//!    the DirectML adapters of [`dxgi`], `embedding/vision.rs`).
 //! 2. **Quick test, once:** the engine measures both ways ([`Timing`]) and [`judge`] decides. The
 //!    result is kept under [`probe_key`] (device, driver, model file, build), so it runs again only
 //!    when one of them changes.
@@ -19,6 +20,7 @@
 //! A graphics card the system shows but llama.cpp cannot use (no Vulkan driver): [`driver`].
 
 pub mod driver;
+pub mod dxgi;
 #[cfg(test)]
 mod tests;
 
@@ -89,18 +91,6 @@ pub fn dedicated_memory(gpus: &[Gpu]) -> Option<u64> {
 /// graphics backend at all: a PC without a Vulkan driver, a build without llama.cpp's GPU part).
 pub fn small_model_unit(metal: bool, gpus: &[Gpu]) -> Unit {
     if metal || gpus.iter().any(|g| !g.integrated) {
-        Unit::Gpu
-    } else {
-        Unit::Cpu
-    }
-}
-
-/// The image encoder (ONNX, `embedding/vision_directml.rs`): the graphics unit only through
-/// DirectML (`directml`: a Windows build), with a display adapter that has its driver
-/// ([`driver::has_driver`]), and for an encoder file prepared for DirectML (`prepared`); else the CPU.
-/// CoreML was never faster on a Mac, other ONNX models stay on the CPU (`handbuch/core.md` "Rechenweg").
-pub fn vision_encoder_unit(directml: bool, adapters: &[driver::Adapter], prepared: bool) -> Unit {
-    if directml && prepared && adapters.iter().any(driver::has_driver) {
         Unit::Gpu
     } else {
         Unit::Cpu
@@ -205,6 +195,48 @@ pub fn judge(p: &Probe) -> (Unit, String) {
     let speedup = cpu.ms / gpu.ms.max(0.001);
     let unit = if speedup >= MIN_SPEEDUP { Unit::Gpu } else { Unit::Cpu };
     (unit, format!("graphics {:.0} ms, CPU {:.0} ms ({speedup:.2}x)", gpu.ms, cpu.ms))
+}
+
+/// Smallest cosine between a graphics unit's and the CPU's image-encoder output for which the
+/// graphics unit counts as computing the same (stored image vectors stay valid).
+pub const MIN_COSINE: f32 = 0.9999;
+
+/// One graphics adapter's run of the image encoder on the first image: `ms` `None` = it failed
+/// (load or run); `cosine` against the CPU's output.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GraphicsTry {
+    pub adapter: u32,
+    pub ms: Option<f64>,
+    pub cosine: f32,
+}
+
+/// The adapter to keep for the image encoder after measuring it against the CPU (`cpu_ms`):
+/// each try is judged like the chat model's quick test ([`judge`]: at least [`MIN_SPEEDUP`],
+/// same results = cosine ≥ [`MIN_COSINE`]); of those that pass, the fastest; none = the CPU.
+/// The reason names every try (for the log).
+pub fn pick_graphics(cpu_ms: f64, tries: &[GraphicsTry]) -> (Option<u32>, String) {
+    let mut best: Option<GraphicsTry> = None;
+    let mut parts = Vec::new();
+    for t in tries {
+        let probe = Probe { gpu: t.ms.map(|ms| Timing { ms }), cpu: Some(Timing { ms: cpu_ms }), agree: t.cosine >= MIN_COSINE };
+        let (unit, why) = judge(&probe);
+        parts.push(format!("adapter {}: {why}, cosine {:.6}", t.adapter, t.cosine));
+        if unit == Unit::Gpu && best.is_none_or(|b| t.ms < b.ms) {
+            best = Some(*t);
+        }
+    }
+    let reason = if parts.is_empty() { "no graphics adapter to try".to_string() } else { parts.join("; ") };
+    (best.map(|b| b.adapter), reason)
+}
+
+/// Graphics failures in a row after which a model stays on the CPU (chat model, image encoder).
+pub const FAILURES_TO_KEEP_CPU: u32 = 3;
+
+/// The failure count after one more failure, and whether the CPU is kept from now on; a
+/// success in between starts the count again (the caller sets it to 0).
+pub fn after_failure(previous: u32) -> (u32, bool) {
+    let n = previous.saturating_add(1);
+    (n, n >= FAILURES_TO_KEEP_CPU)
 }
 
 /// Whether the CPU run may stop: after `done` of `total` steps its projected time is already
