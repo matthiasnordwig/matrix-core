@@ -96,11 +96,15 @@ pub(crate) fn rrf_fuse_weighted(lists: &[(&[i64], f32)], k: usize, top_k: usize)
 }
 
 impl Database {
-    /// Map each selected context to its embedding model id.
+    /// Map each selected context to its embedding model id. A context named more than once counts
+    /// once: searched twice, its passages came back doubled (vector path) or with twice the fused
+    /// score of another collection's (hybrid path).
     pub(crate) fn contexts_by_model(&self, context_ids: &[i64]) -> Result<HashMap<i64, Vec<i64>>> {
         let mut by_model: HashMap<i64, Vec<i64>> = HashMap::new();
+        let mut seen = std::collections::HashSet::new();
         for &cid in context_ids {
-            if let Some(ctx) = self.context(cid)?
+            if seen.insert(cid)
+                && let Some(ctx) = self.context(cid)?
                 && let Some(model_id) = ctx.embedding_model_id
             {
                 by_model.entry(model_id).or_default().push(cid);

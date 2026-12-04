@@ -557,3 +557,27 @@ fn weighted_rrf_lets_a_strong_vector_hit_beat_double_presence() {
     assert_eq!(top(0.25, 10), 1);
     assert_eq!(top(1.0, 10), 2);
 }
+
+/// Metamorphic: naming a collection twice in the scope asks the same question — same passages, each
+/// once, same scores (an agent's `context_ids: [3, 3]`).
+#[test]
+fn a_collection_named_twice_is_searched_once() {
+    let db = Database::open_in_memory().unwrap();
+    let m = model(&db, "m", 4);
+    let a = context_with_vectors(&db, "A", m.id, 4, &[vec![1.0, 0.0, 0.0, 0.0], vec![0.6, 0.8, 0.0, 0.0]]);
+    let b = context_with_vectors(&db, "B", m.id, 4, &[vec![0.9, 0.1, 0.0, 0.0], vec![0.0, 0.0, 1.0, 0.0]]);
+    let by_model: std::collections::HashMap<i64, Vec<f32>> = [(m.id, vec![1.0, 0.0, 0.0, 0.0])].into();
+    let key = |hits: Vec<ScoredChunk>| hits.into_iter().map(|h| (h.chunk_id, h.score.to_bits())).collect::<Vec<_>>();
+
+    let once = key(db.retrieve_with(&[1, 2], &by_model, 3, None).unwrap());
+    let twice = key(db.retrieve_with(&[1, 2, 1], &by_model, 3, None).unwrap());
+    assert_eq!(once, twice, "vector search");
+    assert_eq!(once.iter().map(|h| h.0).collect::<Vec<_>>(), vec![a[0], b[0], a[1]]);
+
+    let once = key(db.retrieve_hybrid_with(&[1, 2], &by_model, "chunk", 4, None).unwrap());
+    let twice = key(db.retrieve_hybrid_with(&[1, 1, 2], &by_model, "chunk", 4, None).unwrap());
+    assert_eq!(once, twice, "hybrid search: the doubled collection must not outweigh the other");
+
+    let rows = db.retrieve_batch(&[1, 1], &[by_model.clone()], 3, None).unwrap();
+    assert_eq!(rows[0].iter().map(|h| h.chunk_id).collect::<Vec<_>>(), vec![a[0], a[1]], "batch search");
+}
