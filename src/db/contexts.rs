@@ -354,10 +354,12 @@ impl Database {
                 "INSERT INTO documents
                     (context_id, name, zip_entry, byte_size, page_count, content_hash,
                      extracted_text, ingested_at, description, chunker,
-                     taken_at_ms, tz_offset_min, time_source, origin, lat, lon, place_id, device)
+                     taken_at_ms, tz_offset_min, time_source, origin, lat, lon, place_id, device,
+                     sender, doc_date, folder)
                  SELECT ?2, name, zip_entry, byte_size, page_count, content_hash,
                         extracted_text, ingested_at, description, chunker,
-                        taken_at_ms, tz_offset_min, time_source, origin, lat, lon, place_id, device
+                        taken_at_ms, tz_offset_min, time_source, origin, lat, lon, place_id, device,
+                        sender, doc_date, folder
                  FROM documents WHERE id = ?1",
                 params![doc_id, dst],
             )?;

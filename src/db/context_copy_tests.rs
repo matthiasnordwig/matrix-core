@@ -137,3 +137,17 @@ fn repeat_links_and_keys_follow_the_copy() {
     // The source keeps its own links.
     assert_eq!(db.chunk_duplicate_rows(src).unwrap().len(), 2);
 }
+
+/// Regression: sender, date and folder (the search filters, schema_v75) were left out of the copy — a filter by
+/// sender found nothing in it.
+#[test]
+fn sender_date_and_folder_follow_the_copy() {
+    let db = Database::open_in_memory().unwrap();
+    let (src, dst) = (ctx(&db, "S"), ctx(&db, "D"));
+    let d = doc(&db, src, "mail.eml");
+    let meta = DocMeta { sender: Some("anna@example.org".into()), date: Some("2024-05-01".into()), folder: Some("Inbox".into()) };
+    db.set_document_meta(d, &meta).unwrap();
+    db.copy_context_chunks(src, dst).unwrap();
+    let copy = db.list_documents(dst).unwrap()[0].id;
+    assert_eq!(db.document_meta(copy).unwrap(), Some(meta));
+}
