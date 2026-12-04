@@ -61,3 +61,14 @@ fn normalize_handles_hyphen_and_whitespace_at_text_end() {
     assert_eq!(n, "abc ");
     assert_eq!(map, vec![0, 1, 2, 3]);
 }
+
+/// A quote that uses both ways to write a gap ("..." before "…"): each one splits, wherever it stands
+/// (the "…" used to be looked for first, so an earlier "..." stayed inside a fragment and the quote
+/// was not found in its passage).
+#[test]
+fn both_ellipsis_forms_split_in_the_order_they_stand() {
+    assert_eq!(split_ellipsis_fragments("erste Stelle ... zweite Stelle … dritte"), vec!["erste Stelle", "zweite Stelle", "dritte"]);
+    assert_eq!(split_ellipsis_fragments("a … b ... c"), vec!["a", "b", "c"]);
+    let passage = "Die erste Stelle steht hier, dann die zweite Stelle und am Ende die dritte.";
+    assert!(contains_evidence(passage, "erste Stelle ... zweite Stelle … dritte"));
+}

@@ -120,9 +120,8 @@ pub fn split_ellipsis_fragments(evidence: &str) -> Vec<&str> {
     let mut fragments = Vec::new();
     let mut rest = evidence;
     loop {
-        let next = rest.find("…").map(|p| (p, "…".len())).or_else(|| {
-            rest.find("...").map(|p| (p, 3))
-        });
+        // Whichever of the two markers stands first.
+        let next = [rest.find("…").map(|p| (p, "…".len())), rest.find("...").map(|p| (p, 3))].into_iter().flatten().min();
         match next {
             Some((pos, marker_len)) => {
                 let (before, after) = rest.split_at(pos);
