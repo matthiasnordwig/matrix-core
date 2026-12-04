@@ -219,14 +219,15 @@ impl Database {
     /// bound to it fall back from 'embedded' to 'staged' (chunks kept, no
     /// longer searchable) — the FK only nulls `embedding_model_id`.
     pub fn delete_embedding_model(&self, id: i64) -> Result<bool> {
-        self.conn.execute(
-            "UPDATE contexts SET status = 'staged' WHERE embedding_model_id = ?1 AND status = 'embedded'",
-            [id],
-        )?;
-        Ok(self
-            .conn
-            .execute("DELETE FROM embedding_models WHERE id = ?1", [id])?
-            > 0)
+        // Both or neither: a collection set back to 'staged' while its model and vectors stay would
+        // look unsearchable although it is not.
+        self.in_savepoint("delete_embedding_model", || {
+            self.conn.execute(
+                "UPDATE contexts SET status = 'staged' WHERE embedding_model_id = ?1 AND status = 'embedded'",
+                [id],
+            )?;
+            Ok(self.conn.execute("DELETE FROM embedding_models WHERE id = ?1", [id])? > 0)
+        })
     }
 
     // --- reranker_models (MODEL_INFRA_PLAN.md AP2) --------------------------
