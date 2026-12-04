@@ -151,7 +151,10 @@ pub(super) fn migrate_v50_to_v51_embedding_kind(conn: &mut Connection) -> Result
     conn.pragma_update(None, "foreign_keys", false)?;
     let result = (|| -> Result<()> {
         if !already {
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if done_elsewhere(&tx, 51)? {
+                return Ok(());
+            }
             tx.execute_batch(
                 "CREATE TABLE embedding_models_new (
                     id                 INTEGER PRIMARY KEY,
@@ -199,14 +202,32 @@ pub(super) fn migrate_v50_to_v51_embedding_kind(conn: &mut Connection) -> Result
             tx.pragma_update(None, "user_version", 51i64)?;
             tx.commit()?;
         } else {
-            // Table already widened by a partial run; just bump the version.
-            conn.pragma_update(None, "user_version", 51i64)?;
+            // Table already widened by a partial run; just bump the version (never back from a later one).
+            raise_version(conn, 51)?;
         }
         Ok(())
     })();
     // Always restore FK enforcement, even on error.
     conn.pragma_update(None, "foreign_keys", true)?;
     result
+}
+
+/// Whether step `target` is already done, asked under the write lock of `tx`: another program on the same file
+/// finished it while this one waited.
+fn done_elsewhere(tx: &rusqlite::Transaction, target: i64) -> Result<bool> {
+    Ok(tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? >= target)
+}
+
+/// Sets `user_version` to `target` unless it is already there or further (another program on the same file
+/// went on meanwhile: writing the lower number would run every later step again on its tables).
+fn raise_version(conn: &mut Connection, target: i64) -> Result<()> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let now: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if now < target {
+        tx.pragma_update(None, "user_version", target)?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 /// RERANKER_PERF_PLAN.md Phase 2: widen `reranker_models.kind`'s CHECK to accept
@@ -235,11 +256,14 @@ pub(super) fn migrate_v51_to_v52_reranker_kind(conn: &mut Connection) -> Result<
         .unwrap_or(false);
 
     if already {
-        conn.pragma_update(None, "user_version", 52i64)?;
+        raise_version(conn, 52)?;
         return Ok(());
     }
 
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if done_elsewhere(&tx, 52)? {
+        return Ok(());
+    }
     tx.execute_batch(
         "CREATE TABLE reranker_models_new (
             id                 INTEGER PRIMARY KEY,
@@ -291,7 +315,10 @@ pub(super) fn migrate_v89_to_v90_context_ids(conn: &mut Connection) -> Result<()
     conn.pragma_update(None, "foreign_keys", false)?;
     conn.pragma_update(None, "legacy_alter_table", true)?;
     let result = (|| -> Result<()> {
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if done_elsewhere(&tx, 90)? {
+            return Ok(());
+        }
         let sql: String = tx.query_row("SELECT sql FROM sqlite_master WHERE type='table' AND name='contexts'", [], |r| r.get(0))?;
         if !sql.contains("AUTOINCREMENT") {
             let rebuilt = sql

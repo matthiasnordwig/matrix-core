@@ -320,10 +320,12 @@ impl Database {
 
     /// Runs the migrations up to version `last` (tests stop early to seed an older database).
     pub(super) fn migrate_until(conn: &mut Connection, last: usize) -> Result<()> {
-        let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        let version_of = |c: &Connection| c.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0));
         for (i, sql) in MIGRATIONS[..last].iter().enumerate() {
             let target = (i + 1) as i64;
-            if version < target {
+            // Read anew for every step: another program on the same file (two stdio programs on one data
+            // folder) may have run it meanwhile.
+            if version_of(conn)? < target {
                 // v51 rebuilds `embedding_models` to widen its `kind` CHECK for
                 // `local_gguf`. A table rebuild with FK-referencing children
                 // (`contexts`/`embeddings`/`ontology_type_vector_cache`) MUST run
@@ -351,7 +353,12 @@ impl Database {
                     continue;
                 }
 
-                let tx = conn.transaction()?;
+                // The write lock first, then the version once more: a step another program finished while
+                // this one waited for the lock is not run again on the tables it already changed.
+                let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                if version_of(&tx)? >= target {
+                    continue;
+                }
                 tx.execute_batch(sql)?;
 
                 if target == 9 {

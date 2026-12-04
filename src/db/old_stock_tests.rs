@@ -196,3 +196,37 @@ fn an_update_stopped_by_a_full_disk_loses_nothing_and_continues() {
     clean(&path);
     assert!(stopped_at.len() >= 3, "the update was stopped at several versions: {stopped_at:?}");
 }
+
+/// Two programs open the same old database at once (two windows of an agent each start the stdio program on one
+/// data folder): the second read the old version, waited for the first to finish its step, and then ran the same
+/// step again on the already updated tables. Each step now looks at the version again once it holds the write lock.
+#[test]
+fn a_second_program_opening_during_the_update_does_not_repeat_a_step() {
+    let path = std::env::temp_dir().join(format!("matrix-two-openers-{}.sqlite", std::process::id()));
+    let clean = |p: &std::path::Path| {
+        for ext in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{ext}", p.display()));
+        }
+    };
+    clean(&path);
+    let mut first = Connection::open(&path).unwrap();
+    first.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;").unwrap();
+    Database::migrate_until(&mut first, 88).unwrap();
+    assert!(seed(&first).is_empty());
+    let before = read(&first);
+    // The first program is in the middle of step 89 …
+    first.execute_batch(&format!("BEGIN IMMEDIATE; {}", super::MIGRATIONS[88])).unwrap();
+    // … when the second one opens the file: it sees version 88 and waits for the write lock.
+    let second = {
+        let path = path.clone();
+        std::thread::spawn(move || Database::open(&path).map(|db| (db.schema_version().unwrap(), read(&db.conn))))
+    };
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    first.execute_batch("PRAGMA user_version = 89; COMMIT;").unwrap();
+    drop(first);
+    let (version, after) = second.join().unwrap().unwrap_or_else(|e| panic!("the second program does not open: {e}"));
+    assert_eq!(version, super::MIGRATIONS.len() as i64);
+    let lost = missing(88, &before, &after);
+    assert!(lost.is_empty(), "{lost:#?}");
+    clean(&path);
+}

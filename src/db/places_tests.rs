@@ -103,35 +103,9 @@ fn pending_rows_count_only_for_the_job_that_wrote_them() {
     assert_eq!(db.documents_with_content(ctx, "h3", &[doc]).unwrap(), vec![doc], "a job sees its own new version");
 }
 
-/// A connection migrated through v87 (same hooks as `Database::migrate`).
+/// A connection migrated through v87.
 fn migrate_to_87() -> Connection {
-    let mut conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
-    for (i, sql) in super::MIGRATIONS[..87].iter().enumerate() {
-        let target = (i + 1) as i64;
-        if target == 51 {
-            super::migrate_v50_to_v51_embedding_kind(&mut conn).unwrap();
-            continue;
-        }
-        if target == 52 {
-            super::migrate_v51_to_v52_reranker_kind(&mut conn).unwrap();
-            continue;
-        }
-        let tx = conn.transaction().unwrap();
-        tx.execute_batch(sql).unwrap();
-        if target == 9 {
-            super::migrate_v8_to_v9_profiles(&tx).unwrap();
-        }
-        if target == 50 {
-            super::migrate_v49_to_v50_reranker(&tx).unwrap();
-        }
-        if target == 75 {
-            super::doc_meta::backfill(&tx).unwrap();
-        }
-        tx.pragma_update(None, "user_version", target).unwrap();
-        tx.commit().unwrap();
-    }
-    conn
+    super::vision_tests::migrate_to(87)
 }
 
 fn old_doc(conn: &Connection, ctx: i64, name: &str, text: &str) -> i64 {
