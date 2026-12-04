@@ -61,6 +61,18 @@ pub fn build_pair_tokens(query_with_specials: &[i32], doc_with_specials: &[i32])
     out
 }
 
+/// The question's tokens (`<s> q… </s>`) cut to `budget`: its first `budget − 1` tokens and its closing
+/// token. A question longer than the whole window left no room for any passage, so every candidate got
+/// the same score (`rerank::MAX_QUERY_TOKENS`).
+pub fn cap_query_tokens(query_with_specials: &[i32], budget: usize) -> Vec<i32> {
+    match query_with_specials.split_last() {
+        Some((&close, body)) if query_with_specials.len() > budget && budget >= 2 => {
+            body[..budget - 1].iter().copied().chain([close]).collect()
+        }
+        _ => query_with_specials.to_vec(),
+    }
+}
+
 #[cfg(feature = "gguf")]
 pub use imp::GgufReranker;
 
@@ -74,12 +86,12 @@ mod imp {
     use llama_cpp_2::model::{AddBos, LlamaModel};
     use llama_cpp_2::token::LlamaToken;
 
-    use super::build_pair_tokens;
+    use super::{build_pair_tokens, cap_query_tokens};
     use crate::{CoreError, Result};
 
     /// XLM-R effective max sequence ≈ 1024 (positions offset by 2). Truncate each
     /// pair to fit: the app feeds whole passages, so this is where a long one ends.
-    const MAX_SEQ_LEN: usize = 1024;
+    use crate::embedding::rerank::{MAX_QUERY_TOKENS, MAX_SEQ_LEN};
 
     /// Process-global llama.cpp backend, shared with the LLM engine and the
     /// GGUF embedder via `crate::llama_backend` (a module-local singleton here
@@ -152,6 +164,8 @@ mod imp {
                 .into_iter()
                 .map(|t| t.0)
                 .collect();
+            // A question of more than half the window is cut to that half, so each passage keeps room.
+            let query_tokens = cap_query_tokens(&query_tokens, MAX_QUERY_TOKENS);
 
             let mut out: Vec<f32> = Vec::with_capacity(docs.len());
             for &doc in docs {
@@ -246,6 +260,22 @@ mod tests {
         let q = [0, 9, 2];
         let d = [0];
         assert_eq!(build_pair_tokens(&q, &d), vec![0, 9, 2, 2, 0]);
+    }
+
+    #[test]
+    fn a_question_longer_than_its_share_keeps_its_start_and_its_closing_token() {
+        use super::cap_query_tokens;
+        let q: Vec<i32> = [0].into_iter().chain(10..20).chain([2]).collect(); // <s> 10 tokens </s>
+        assert_eq!(cap_query_tokens(&q, 12), q);
+        assert_eq!(cap_query_tokens(&q, 5), vec![0, 10, 11, 12, 2]);
+        assert_eq!(cap_query_tokens(&[], 5), Vec::<i32>::new());
+        // With a long passage behind it the pair still holds passage tokens within the window.
+        let long_q: Vec<i32> = [0].into_iter().chain(std::iter::repeat_n(7, 3000)).chain([2]).collect();
+        let d: Vec<i32> = [0].into_iter().chain(std::iter::repeat_n(9, 300)).chain([2]).collect();
+        let budget = crate::embedding::rerank::MAX_QUERY_TOKENS;
+        let pair = build_pair_tokens(&cap_query_tokens(&long_q, budget), &d);
+        let window = &pair[..pair.len().min(crate::embedding::rerank::MAX_SEQ_LEN)];
+        assert_eq!(window.iter().filter(|t| **t == 9).count(), 300, "the whole passage is inside the window");
     }
 
     #[test]

@@ -30,6 +30,23 @@ pub fn rank_merge(scores: &[f32], top_k: usize) -> Vec<usize> {
     idx
 }
 
+/// Most tokens of one (question, passage) pair, and the share of it the question may take. A question
+/// longer than the whole window (a table row or a pasted text as the question) left no room for any
+/// passage: every candidate was the same input, got the same score, and the reranker sorted nothing.
+pub const MAX_SEQ_LEN: usize = 1024;
+pub const MAX_QUERY_TOKENS: usize = MAX_SEQ_LEN / 2;
+
+/// `query` cut to its first `budget` tokens, given the byte range of each of its tokens in order
+/// (`offsets`, as the tokenizer reports them); unchanged when it has no more.
+pub fn cut_query<'a>(query: &'a str, offsets: &[(usize, usize)], budget: usize) -> &'a str {
+    if offsets.len() <= budget {
+        return query;
+    }
+    let end = offsets[..budget].iter().map(|o| o.1).max().unwrap_or(0).min(query.len());
+    let end = (0..=end).rev().find(|&e| query.is_char_boundary(e)).unwrap_or(0);
+    &query[..end]
+}
+
 /// The error text of a scoring stopped on request (`score_pairs_until`, ONNX and GGUF).
 pub const STOPPED: &str = "rerank stopped: nobody waits for the scores any more";
 
@@ -68,7 +85,7 @@ mod imp {
 
     /// XLM-R offsets positions by 2 (`max_position_embeddings=1026` → effective
     /// max sequence ≈ 1024). Truncate each (query, doc) pair to fit.
-    const MAX_SEQ_LEN: usize = 1024;
+    use super::{cut_query, MAX_QUERY_TOKENS, MAX_SEQ_LEN};
 
     /// Score at most this many pairs per session run, to bound peak memory on the
     /// 1.11 GB model. Pairs are padded to the batch's longest sequence.
@@ -142,6 +159,12 @@ mod imp {
             if docs.is_empty() {
                 return Ok(Vec::new());
             }
+            // A question of more than half the window is cut to that half, so each passage keeps room.
+            let alone = self
+                .tokenizer
+                .encode(query, false)
+                .map_err(|e| CoreError::Embedding(format!("rerank tokenize: {e}")))?;
+            let query = cut_query(query, alone.get_offsets(), MAX_QUERY_TOKENS);
             let mut out: Vec<f32> = Vec::with_capacity(docs.len());
             for batch in docs.chunks(BATCH_SIZE) {
                 if stop() {
@@ -229,6 +252,24 @@ pub use imp::OrtReranker;
 #[cfg(test)]
 mod tests {
     use super::rank_merge;
+
+    /// A question longer than its share is cut at a token end, on a character boundary; a shorter one
+    /// stays as it is (also with no tokens at all).
+    #[test]
+    fn a_question_longer_than_its_share_is_cut_at_a_token_end() {
+        use super::{cut_query, MAX_QUERY_TOKENS, MAX_SEQ_LEN};
+        let q = "Wie lange läuft die Frist?";
+        let offsets: Vec<(usize, usize)> = q.split(' ').scan(0, |at, w| { let o = (*at, *at + w.len()); *at = o.1 + 1; Some(o) }).collect();
+        assert_eq!(cut_query(q, &offsets, 9), q);
+        assert_eq!(cut_query(q, &offsets, 3), "Wie lange läuft");
+        assert_eq!(cut_query(q, &[], 3), q);
+        assert_eq!(cut_query(q, &offsets, 0), "");
+        // An offset inside a character (a tokenizer counting otherwise) never splits it.
+        assert_eq!(cut_query("äöü", &[(0, 1), (1, 3), (3, 6)], 1), "");
+        assert_eq!(cut_query("äöü", &[(0, 2), (2, 99)], 1), "ä");
+        // The question never takes the whole window: the passage keeps at least half.
+        assert!(MAX_QUERY_TOKENS * 2 <= MAX_SEQ_LEN && MAX_QUERY_TOKENS > 0);
+    }
 
     #[test]
     fn rank_merge_sorts_desc_and_truncates() {
