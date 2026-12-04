@@ -246,3 +246,30 @@ fn upsert_lens_edge_verdict_preserves_resolved_type_when_only_verdict_changes() 
     let edges_for_lens = db.get_ontology_edges_full_for_lens(ctx).unwrap();
     assert!(edges_for_lens.is_empty(), "a 'deleted' verdict must exclude the edge from get_ontology_edges_full_for_lens");
 }
+
+/// "Keep all" / "Delete all" on a large review list: more ids than one SQL statement takes variables
+/// (32 766) failed as a whole ("too many SQL variables"), nothing was removed.
+#[test]
+fn bulk_deletes_take_more_ids_than_one_statement_holds() {
+    let db = db();
+    let (ctx, chunk_id) = seed_context_with_chunk(&db, "CtxMany");
+    let a = node(&db, ctx, "A", "ORGANIZATION");
+    let b = node(&db, ctx, "B", "ORGANIZATION");
+    let c = node(&db, ctx, "C", "ORGANIZATION");
+    let e1 = edge(&db, ctx, chunk_id, a.id, b.id, "REL");
+    let e2 = edge(&db, ctx, chunk_id, b.id, c.id, "REL");
+    db.insert_ontology_edge_review(ctx, e1.id, Some(chunk_id), "REL", None, "lint: self_loop: a").unwrap();
+    db.insert_ontology_edge_review(ctx, e2.id, Some(chunk_id), "REL", None, "lint: self_loop: b").unwrap();
+    let reviews: Vec<i64> = db.list_ontology_edge_reviews(ctx).unwrap().iter().map(|r| r.id).collect();
+    // The real ids at both ends of a list longer than the limit.
+    let padded = |real: &[i64]| -> Vec<i64> {
+        let mut ids = vec![real[0]];
+        ids.extend(1_000_000..1_040_000);
+        ids.push(real[1]);
+        ids
+    };
+    assert_eq!(db.bulk_delete_ontology_edge_reviews(&padded(&reviews)).unwrap(), 2);
+    assert!(db.list_ontology_edge_reviews(ctx).unwrap().is_empty());
+    assert_eq!(db.bulk_delete_ontology_edges(&padded(&[e1.id, e2.id])).unwrap(), 2);
+    assert!(db.list_ontology_edges(ctx).unwrap().is_empty());
+}

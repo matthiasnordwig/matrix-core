@@ -102,14 +102,7 @@ impl Database {
     /// so the placeholder list is built manually (ids are i64s from our own
     /// DB, never user text — no injection surface).
     pub fn bulk_delete_ontology_edge_reviews(&self, ids: &[i64]) -> Result<usize> {
-        if ids.is_empty() {
-            return Ok(0);
-        }
-        let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let sql = format!("DELETE FROM ontology_edge_reviews WHERE id IN ({placeholders})");
-        let params = rusqlite::params_from_iter(ids.iter());
-        let n = self.conn.execute(&sql, params)?;
-        Ok(n)
+        self.delete_by_ids("ontology_edge_reviews", ids)
     }
 
     /// Bulk "delete edge": removes the flagged edges themselves; their review
@@ -117,13 +110,19 @@ impl Database {
     /// `discard_ontology_edge_review` command). Returns the number of edges
     /// actually deleted.
     pub fn bulk_delete_ontology_edges(&self, edge_ids: &[i64]) -> Result<usize> {
-        if edge_ids.is_empty() {
-            return Ok(0);
+        self.delete_by_ids("ontology_edges", edge_ids)
+    }
+
+    /// `DELETE FROM table WHERE id IN (ids)` in one transaction, in pieces: one statement takes at most
+    /// 32 766 variables, a longer list failed as a whole ("too many SQL variables").
+    fn delete_by_ids(&self, table: &str, ids: &[i64]) -> Result<usize> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut n = 0;
+        for piece in ids.chunks(10_000) {
+            let placeholders = vec!["?"; piece.len()].join(",");
+            n += tx.execute(&format!("DELETE FROM {table} WHERE id IN ({placeholders})"), rusqlite::params_from_iter(piece.iter()))?;
         }
-        let placeholders = edge_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let sql = format!("DELETE FROM ontology_edges WHERE id IN ({placeholders})");
-        let params = rusqlite::params_from_iter(edge_ids.iter());
-        let n = self.conn.execute(&sql, params)?;
+        tx.commit()?;
         Ok(n)
     }
 }
