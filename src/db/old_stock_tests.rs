@@ -230,3 +230,31 @@ fn a_second_program_opening_during_the_update_does_not_repeat_a_step() {
     assert!(lost.is_empty(), "{lost:#?}");
     clean(&path);
 }
+
+/// A database written by a newer Matrix (an older plugin or app started on the same data folder): the open
+/// used to succeed and the older program then read and wrote tables it does not know. It is refused with a
+/// message that says what to do, and nothing in the file is written.
+#[test]
+fn a_database_of_a_newer_version_is_refused_and_left_untouched() {
+    let path = std::env::temp_dir().join(format!("matrix-newer-{}.sqlite", std::process::id()));
+    let clean = |p: &std::path::Path| {
+        for ext in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{ext}", p.display()));
+        }
+    };
+    clean(&path);
+    let newer = super::MIGRATIONS.len() as i64 + 1;
+    {
+        let db = Database::open(&path).unwrap();
+        // What the newer version did: a table rebuilt in a way this program does not know.
+        db.conn.execute_batch(&format!("ALTER TABLE documents RENAME COLUMN name TO title; PRAGMA user_version = {newer};")).unwrap();
+        db.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+    }
+    let bytes = std::fs::read(&path).unwrap();
+    let Err(e) = Database::open(&path) else { panic!("a newer database must not open") };
+    let text = e.to_string();
+    assert!(text.contains("newer version of Matrix") && text.contains("update"), "{text}");
+    assert!(matches!(e, super::CoreError::NewerDatabase { found, supported } if found == newer && supported == newer - 1));
+    assert_eq!(std::fs::read(&path).unwrap(), bytes, "the file is as it was");
+    clean(&path);
+}

@@ -112,6 +112,8 @@ pub enum CoreError {
     NotFound(String),
     #[error("invalid pool membership: {0}")]
     InvalidPoolMembers(String),
+    #[error("this data folder was written by a newer version of Matrix (database version {found}, this program reads up to {supported}): please update Matrix; nothing was changed")]
+    NewerDatabase { found: i64, supported: i64 },
     #[error("invalid state: {0}")]
     InvalidState(String),
     #[error("secrets: {0}")]
@@ -296,6 +298,12 @@ impl Database {
     }
 
     fn init(mut conn: Connection) -> Result<Self> {
+        // A file of a newer Matrix is refused before anything is written: this program would read and
+        // write tables it does not know (an older plugin or app on a newer data folder).
+        let found: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if found > MIGRATIONS.len() as i64 {
+            return Err(CoreError::NewerDatabase { found, supported: MIGRATIONS.len() as i64 });
+        }
         // Must be set outside a transaction.
         conn.execute_batch(
             "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;",
