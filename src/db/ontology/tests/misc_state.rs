@@ -1,4 +1,4 @@
-use super::fixtures::{db, seed_context_with_chunk};
+use super::fixtures::{db, edge, node, seed_context_with_chunk};
 
 // --- metrics (rolling last-3-runs window) -----------------------------------
 
@@ -111,4 +111,25 @@ fn run_log_nullable_fields_round_trip_as_none() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].finished_at, None);
     assert_eq!(rows[0].sample_error, None);
+}
+
+/// Node ids are global: a merge across two collections would move one collection's edges into the other and
+/// delete a node there. The pair is skipped like one with a missing node.
+#[test]
+fn merge_skips_a_pair_of_two_collections() {
+    let db = db();
+    let (first, chunk_id) = seed_context_with_chunk(&db, "MergeFirst");
+    let (second, other_chunk) = seed_context_with_chunk(&db, "MergeSecond");
+    let keep = node(&db, first, "Acme", "ORG");
+    let foreign = node(&db, second, "Acme", "ORG");
+    let partner = node(&db, second, "Zebra", "ORG");
+    edge(&db, second, other_chunk, foreign.id, partner.id, "OWNS");
+    let twin = node(&db, first, "ACME", "ORG");
+    edge(&db, first, chunk_id, twin.id, keep.id, "PART_OF");
+
+    let executed = db.merge_ontology_nodes(&[(keep.id, foreign.id), (keep.id, twin.id)]).unwrap();
+    assert_eq!(executed, vec![(keep.id, twin.id)], "only the pair of one collection is merged");
+    assert_eq!(db.list_ontology_nodes(second).unwrap().len(), 2, "the other collection keeps its node");
+    assert_eq!(db.list_ontology_edges(second).unwrap().len(), 1);
+    assert!(db.list_ontology_merge_log(second).unwrap().is_empty());
 }

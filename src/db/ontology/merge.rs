@@ -24,21 +24,20 @@ impl Database {
     /// as winner; chain resolution happens in the caller, this is the
     /// last-line safety net). A pair whose LOSER no longer exists (already
     /// merged away by an earlier pair in the same batch) is skipped the same
-    /// way — nothing left to log or delete. After rewiring, self-loops on the
+    /// way — nothing left to log or delete. A pair whose nodes belong to two
+    /// collections is skipped too. After rewiring, self-loops on the
     /// winner are deleted: an edge keep<->drop becomes keep->keep, a meaningless
     /// "A -> A" artefact the duplicate-edge collapse does not catch.
     pub fn merge_ontology_nodes(&self, merges: &[(i64, i64)]) -> Result<Vec<(i64, i64)>> {
         let tx = self.conn.unchecked_transaction()?;
         let mut executed = Vec::with_capacity(merges.len());
         for &(keep_id, drop_id) in merges {
-            let keeper_alive: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM ontology_nodes WHERE id = ?1)",
-                [keep_id],
-                |row| row.get(0),
-            )?;
-            if !keeper_alive {
+            let keeper_context: Option<i64> = tx
+                .query_row("SELECT context_id FROM ontology_nodes WHERE id = ?1", [keep_id], |row| row.get(0))
+                .optional()?;
+            let Some(keeper_context) = keeper_context else {
                 continue;
-            }
+            };
             let loser: Option<(i64, String, String)> = tx
                 .query_row(
                     "SELECT context_id, label, entity_type FROM ontology_nodes WHERE id = ?1",
@@ -49,6 +48,10 @@ impl Database {
             let Some((context_id, loser_label, loser_entity_type)) = loser else {
                 continue;
             };
+            // Node ids are global: a pair of two collections would move edges across them. Skipped like a missing node.
+            if context_id != keeper_context {
+                continue;
+            }
             tx.execute("
                 INSERT INTO ontology_edge_chunks (edge_id, chunk_id, evidence)
                 SELECT keep_edge.id, drop_chunk.chunk_id, drop_chunk.evidence
