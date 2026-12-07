@@ -232,6 +232,19 @@ impl Database {
         })
     }
 
+    /// What the root `id` holds, counted in SQL: places present, places marked missing, files only hashed (present).
+    pub fn root_counts(&self, id: i64) -> Result<(usize, usize, usize)> {
+        let (present, missing): (i64, i64) = self.conn.query_row(
+            "SELECT COUNT(*) FILTER (WHERE missing_since IS NULL), COUNT(*) FILTER (WHERE missing_since IS NOT NULL)
+               FROM source_files WHERE root_id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let hashed: i64 =
+            self.conn.query_row("SELECT COUNT(*) FROM hashed_files WHERE root_id = ?1 AND missing_since IS NULL", [id], |r| r.get(0))?;
+        Ok((present as usize, missing as usize, hashed as usize))
+    }
+
     /// Documents of the root `id` that have no place outside it (what removing the root takes out of Matrix), by id.
     pub fn documents_only_in_root(&self, id: i64) -> Result<Vec<i64>> {
         let mut stmt = self.conn.prepare(

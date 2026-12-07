@@ -1,7 +1,7 @@
 //! Tests for `source_roots.rs` and `hashed_files.rs` (schema_v91): a place belongs to the deepest root holding
 //! it (component-wise), the migration links existing places, rewriting a root's path keeps every link and moves
 //! only its own places, removing a root names the documents that lose their last place and leaves the others,
-//! hashed files are marked, never deleted by a listing.
+//! hashed files are marked, never deleted by a listing; a root's counts are its own places only.
 
 use proptest::prelude::*;
 
@@ -122,6 +122,24 @@ fn a_document_with_a_place_elsewhere_is_not_named_for_removal() {
     place(&db, upload, ctx, "/one/up.pdf");
     place(&db, upload, ctx, "/data/originals/up.pdf");
     assert!(db.documents_only_in_root(r1).unwrap().is_empty(), "both have a place outside the root");
+}
+
+#[test]
+fn a_roots_counts_are_its_own_places_only() {
+    let db = Database::open_in_memory().unwrap();
+    let ctx = context(&db, "A");
+    let r = db.add_app_root(ctx, "/f", None, &[], None).unwrap();
+    db.add_app_root(ctx, "/g", None, &[], None).unwrap();
+    for (name, path) in [("a", "/f/a.pdf"), ("b", "/f/b.pdf"), ("c", "/g/c.pdf")] {
+        let doc = document(&db, ctx, name);
+        place(&db, doc, ctx, path);
+    }
+    db.mark_sources_missing(ctx, &["/f/b.pdf".into()], 5).unwrap();
+    for p in ["/f/x.bin", "/f/y.bin", "/g/z.bin"] {
+        db.record_hashed_file(&HashedFile { context_id: ctx, root_id: None, path: p.into(), byte_size: 1, mtime_ns: 1, sha256: "h".into(), missing_since: None }).unwrap();
+    }
+    db.mark_hashed_missing(ctx, &["/f/y.bin".into()], 5).unwrap();
+    assert_eq!(db.root_counts(r).unwrap(), (1, 1, 1));
 }
 
 #[test]
