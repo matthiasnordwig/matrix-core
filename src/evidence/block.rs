@@ -49,7 +49,7 @@ impl Header {
     /// Exactly 160 hex digits (either case) — an explorer's `/block/<hash>/header` answer. One line end after them
     /// (`\n` or `\r\n`, as some explorers and proxies add) is cut off; any other byte, before, inside or after, is refused.
     pub fn from_hex(text: &[u8]) -> Result<Self, BlockError> {
-        let text = text.strip_suffix(b"\r\n").or_else(|| text.strip_suffix(b"\n")).unwrap_or(text);
+        let text = without_line_end(text);
         if text.len() != 160 {
             return Err(BlockError::BadLength);
         }
@@ -100,6 +100,11 @@ impl Header {
         }
         Ok(())
     }
+}
+
+/// `text` without one line end at its end (`\n` or `\r\n`): what [`Header::from_hex`] cuts off.
+pub(crate) fn without_line_end(text: &[u8]) -> &[u8] {
+    text.strip_suffix(b"\r\n").or_else(|| text.strip_suffix(b"\n")).unwrap_or(text)
 }
 
 /// The target of compact `bits` as a 256-bit big-endian number; `None` if negative, zero or over 256 bits (as

@@ -138,6 +138,15 @@ fn explorer_header_with_line_end() {
     }
 }
 
+/// The fuzz target `blockkopf` takes an explorer answer with its line end as the reader does (no false finding).
+#[test]
+fn fuzz_target_takes_header_hex_with_line_end() {
+    for end in ["\n", "\r\n"] {
+        let input = [&[0u8][..], good_hex().as_bytes(), end.as_bytes()].concat();
+        assert_eq!(crate::evidence::fuzz::lauf("blockkopf", &input), input.len() - 1);
+    }
+}
+
 fn good_hex() -> String {
     real(830_000)[0].to_hex()
 }

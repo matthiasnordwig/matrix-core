@@ -10,7 +10,7 @@
 //! blocks under an easy test bound, then dated); `feldgruppen` one byte for the group (path, device, place, rest),
 //! then the JSON.
 
-use super::block::{check_block_with, CheckedBlock, Floor, Header};
+use super::block::{check_block_with, without_line_end, CheckedBlock, Floor, Header};
 use super::calendar::{read_answer, CalendarAnswer};
 use super::date::proof_day;
 use super::fields::{Group, GroupValue};
@@ -65,7 +65,8 @@ fn blockkopf(data: &[u8]) -> usize {
     let Some((&mode, rest)) = data.split_first() else { return 0 };
     if mode % 2 == 0 {
         let Ok(h) = Header::from_hex(rest) else { return 0 };
-        assert_eq!(h.to_hex().as_bytes(), rest.to_ascii_lowercase(), "header hex not read back");
+        // an explorer's line end is cut off by the reader, so compared without it
+        assert_eq!(h.to_hex().as_bytes(), without_line_end(rest).to_ascii_lowercase(), "header hex not read back");
         return rest.len();
     }
     let headers: Vec<Header> = rest.chunks_exact(80).map(|c| Header::from_bytes(c).expect("80 bytes")).collect();
