@@ -1151,6 +1151,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "jiff-tzdb"
+version = "0.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0980fca2cc272465bd60e82397607ba9f33add9e48defd77923301bbd03808f2"
+
+[[package]]
 name = "jobserver"
 version = "0.1.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1308,6 +1314,8 @@ dependencies = [
  "chacha20poly1305",
  "fontdb",
  "image",
+ "jiff",
+ "jiff-tzdb",
  "libc",
  "llama-cpp-2",
  "ndarray",

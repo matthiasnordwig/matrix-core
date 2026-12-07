@@ -5,6 +5,7 @@ pub mod compute;
 pub mod db;
 pub mod device_memory;
 pub mod embedding;
+pub mod evidence;
 pub mod inference;
 #[cfg(feature = "gguf")]
 pub mod llama_backend;

@@ -1,0 +1,90 @@
+//! Entries of the fuzz targets of the proof readers (`app/fuzz`, list `fuzz_input::ZIELE` in services, which hands
+//! the input of these targets straight here): each reads untrusted bytes and asserts what must hold for every input —
+//! never a panic, and whatever is accepted is written back byte for byte (the readers accept only canonical form).
+//! A failed assertion is a finding like a crash. Returns how many bytes were accepted (the time measurement relates
+//! time to input plus output).
+//!
+//! Inputs: `ots` a `.ots` file (starts with the magic) or else a stored operation chain; `kalender` one byte for the
+//! length of the requested message (0–64), the message, then the answer body; `blockkopf` one byte for the mode
+//! (even: 160 hex digits as an explorer sends; odd: raw 80-byte headers, checked as a block with its following
+//! blocks under an easy test bound, then dated); `feldgruppen` one byte for the group (path, device, place, rest),
+//! then the JSON.
+
+use super::block::{check_block, CheckedBlock, Floor, Header};
+use super::calendar::{read_answer, CalendarAnswer};
+use super::date::proof_day;
+use super::fields::{Group, GroupValue};
+use super::ots::{self, DetachedFile};
+
+/// The targets of this module.
+pub const ZIELE: [&str; 4] = ["ots", "kalender", "blockkopf", "feldgruppen"];
+
+/// Runs one input of target `ziel` (one of [`ZIELE`]).
+pub fn lauf(ziel: &str, data: &[u8]) -> usize {
+    match ziel {
+        "ots" => ots_lesen(data),
+        "kalender" => kalender(data),
+        "blockkopf" => blockkopf(data),
+        "feldgruppen" => feldgruppen(data),
+        other => panic!("no proof fuzz target {other}"),
+    }
+}
+
+fn ots_lesen(data: &[u8]) -> usize {
+    if data.starts_with(ots::MAGIC) {
+        let Ok(f) = DetachedFile::read(data, ots::FILE) else { return 0 };
+        assert_eq!(f.to_bytes(), data, "accepted .ots is not written back unchanged");
+        assert!(f.timestamp.op_count() <= ots::FILE.max_ops);
+        let v = super::proof::verify(&f, &[], Floor::MAINNET);
+        assert!(v.earliest.is_none(), "a date without any stored block");
+        data.len()
+    } else {
+        let Ok(ops) = ots::decode_ops(data, ots::FILE) else { return 0 };
+        assert_eq!(ots::encode_ops(&ops), data, "accepted chain is not written back unchanged");
+        let _ = super::merkle::run(&[0u8; 32], &ops);
+        data.len()
+    }
+}
+
+fn kalender(data: &[u8]) -> usize {
+    let Some((&n, rest)) = data.split_first() else { return 0 };
+    let n = usize::from(n % 65).min(rest.len());
+    let (msg, body) = rest.split_at(n);
+    match read_answer(200, body, msg) {
+        CalendarAnswer::Stamp(t) => {
+            assert_eq!(t.to_bytes(), body, "accepted answer is not written back unchanged");
+            assert!(t.op_count() <= ots::CALENDAR.max_ops && body.len() <= ots::CALENDAR.max_bytes);
+            body.len()
+        }
+        _ => 0,
+    }
+}
+
+fn blockkopf(data: &[u8]) -> usize {
+    let Some((&mode, rest)) = data.split_first() else { return 0 };
+    if mode % 2 == 0 {
+        let Ok(h) = Header::from_hex(rest) else { return 0 };
+        assert_eq!(h.to_hex().as_bytes(), rest.to_ascii_lowercase(), "header hex not read back");
+        return rest.len();
+    }
+    let headers: Vec<Header> = rest.chunks_exact(80).map(|c| Header::from_bytes(c).expect("80 bytes")).collect();
+    let Some(first) = headers.first() else { return 0 };
+    let floor = Floor::for_tests(0x207f_ffff);
+    let Ok(b) = check_block(7, first.merkle_root(), &headers, &headers, floor) else { return 0 };
+    let again = CheckedBlock::recheck(7, &first.0, &b.follow_bytes(), first.merkle_root(), floor);
+    assert_eq!(again.as_ref(), Ok(&b), "stored headers do not check again");
+    for zone in ["UTC", "Europe/Berlin", "Pacific/Kiritimati", "Pacific/Pago_Pago"] {
+        let d = proof_day(&b, zone).expect("bundled zone");
+        let tz = super::date::time_zone(zone).expect("bundled zone");
+        assert!(d.day >= d.block_time.to_zoned(tz).date(), "proof day before the block's own day");
+    }
+    rest.len()
+}
+
+fn feldgruppen(data: &[u8]) -> usize {
+    let Some((&g, json)) = data.split_first() else { return 0 };
+    let group = Group::ALL[1 + usize::from(g % 4)];
+    let Ok(v) = GroupValue::parse(group, json) else { return 0 };
+    assert_eq!(v.to_bytes(group).as_deref(), Ok(json), "accepted field group is not written back unchanged");
+    json.len()
+}
