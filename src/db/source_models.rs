@@ -42,6 +42,28 @@ pub struct SourceRoot {
     pub cloud_download: bool,
 }
 
+/// The column defaults of schema_v91: a stand-alone program's root, active, hashing files no reader understands.
+impl Default for SourceRoot {
+    fn default() -> Self {
+        SourceRoot {
+            id: 0,
+            context_id: 0,
+            path: String::new(),
+            is_dir: true,
+            recursive: true,
+            checked_at: None,
+            origin: ROOT_ORIGIN_MCP.into(),
+            access: None,
+            excludes: Vec::new(),
+            state: ROOT_STATE_ACTIVE.into(),
+            volume: None,
+            complete_at: None,
+            stamp_unreadable: true,
+            cloud_download: false,
+        }
+    }
+}
+
 pub const ROOT_ORIGIN_MCP: &str = "mcp";
 pub const ROOT_ORIGIN_APP: &str = "app";
 pub const ROOT_STATE_ACTIVE: &str = "active";
