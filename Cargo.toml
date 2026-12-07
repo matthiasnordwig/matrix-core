@@ -5,10 +5,12 @@ version = "0.1.0"
 license = "MIT"
 edition = "2024"
 
-# 💡 DAS HIER JETZT EINTRAGEN:
+# Only an rlib (Cargo's default): nothing links a static or dynamic core library, the app
+# builds its own. With `staticlib`/`cdylib` Cargo drops the hash from the file names
+# (`deps/libapp.rlib`), so a core build and an app build (other features, e.g. llama.cpp)
+# in one target folder overwrite each other's library and later links fail.
 [lib]
 name = "app"
-crate-type = ["staticlib", "cdylib", "rlib"]
 
 [features]
 # Local ONNX embedder on the Apple Neural Engine (CoreML EP). Off by default so
