@@ -13,6 +13,5 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # --lib: src/bin/ has stray debug bins that need the optional `gguf`
-      # feature to compile; unrelated to library correctness (see ISSUES.md).
-      - run: cargo test --lib
+      # All targets (lib tests, examples), so a stale example fails here too.
+      - run: cargo test
