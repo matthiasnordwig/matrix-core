@@ -5,12 +5,12 @@
 
 use proptest::prelude::*;
 
-use super::attrappe::{self, floor, row, Calendar, Chain, Rng};
+use super::attrappe::{self, row, Calendar, Chain, Rng};
 use crate::evidence::block::FOLLOW;
 use crate::evidence::fields::{Device, FieldError, Group, GroupValue, Place, Record, Rest, Row};
 use crate::evidence::merkle::{join, run, Tree};
 use crate::evidence::ots::{self, Attestation, DetachedFile, Op, Timestamp};
-use crate::evidence::proof::{assemble, verify, RoundProof, StoredBlock, Verdict};
+use crate::evidence::proof::{assemble, verify, ProofError, RoundProof, StoredBlock, Verdict};
 
 pub(super) fn fixed() -> Row {
     Row {
@@ -91,6 +91,43 @@ fn field_group_reader_refuses_other_forms() {
     assert_eq!(GroupValue::parse(Group::Device, device.replace(r#""model":"Mac16,7","#, "").as_bytes()), Err(FieldError::Invalid));
     assert_eq!(GroupValue::parse(Group::Path, device.as_bytes()), Err(FieldError::Invalid));
     assert_eq!(GroupValue::parse(Group::File, path.as_bytes()), Err(FieldError::Invalid));
+    // a later format with other keys: „not supported“, not „invalid“
+    let later = format!(r#"{{"path":"x","sha256":"{SHA11}","v":2,"volume":"a"}}"#);
+    assert_eq!(GroupValue::parse(Group::Path, later.as_bytes()), Err(FieldError::Version));
+    assert_eq!(GroupValue::parse(Group::Place, br#"{"v":3}"#), Err(FieldError::Version));
+}
+
+/// A `.ots` needs at least one round, and every round at least one calendar answer: otherwise it vouches for nothing.
+#[test]
+fn assemble_refuses_rounds_without_answers() {
+    let mut rng = Rng(5);
+    let row = attrappe::row(&mut rng);
+    let mut cal = Calendar::new("alice", 1);
+    let stamp = attrappe::pending(&mut cal, &row.root().unwrap());
+    let one = RoundProof { chain: &[], stamps: std::slice::from_ref(&stamp) };
+    assert_eq!(assemble(&row, Group::Path, &[]), Err(ProofError::NoRounds));
+    assert_eq!(assemble(&row, Group::Path, &[RoundProof { chain: &[], stamps: &[] }]), Err(ProofError::NoStamps(0)));
+    assert_eq!(assemble(&row, Group::Path, &[one, RoundProof { chain: &[], stamps: &[] }]), Err(ProofError::NoStamps(1)));
+    assert!(assemble(&row, Group::Path, &[one]).is_ok());
+}
+
+/// `verify` checks the `.ots` for the file it is given: one made for another file is refused, never dated.
+#[test]
+fn verify_refuses_the_proof_of_another_file() {
+    let mut rng = Rng(6);
+    let row = attrappe::row(&mut rng);
+    let mut chain = Chain::new(950_000);
+    let mut cal = Calendar::new("alice", 2);
+    let (stamp, h, _) = attrappe::confirm(&mut cal, &row.root().unwrap(), &mut chain, &mut rng);
+    let file = assemble(&row, Group::File, &[RoundProof { chain: &[], stamps: &[stamp] }]).unwrap();
+    let (a, b) = chain.stored(h);
+    let blocks = [StoredBlock { height: h, header: &a, follow: &b }];
+    assert_eq!(check(&file, &[(h, a.clone(), b.clone())]).earliest().map(|c| c.height()), Some(h));
+    let mut other = row.record.sha256;
+    other[0] ^= 1;
+    assert_eq!(verify(&file, &other, &blocks), Err(ProofError::OtherFile));
+    // the public check runs under the real bound: these mined headers do not reach it
+    assert_eq!(verify(&file, &row.record.sha256, &blocks).unwrap().earliest(), None);
 }
 
 /// The OpenTimestamps client's `make_merkle_tree`, ported line by line (reference for the layout).
@@ -158,7 +195,7 @@ fn stored(chain: &Chain) -> Vec<(u32, Vec<u8>, Vec<u8>)> {
 
 fn check(file: &DetachedFile, blocks: &[(u32, Vec<u8>, Vec<u8>)]) -> Verdict {
     let sb: Vec<StoredBlock> = blocks.iter().map(|(h, a, b)| StoredBlock { height: *h, header: a, follow: b }).collect();
-    verify(file, &sb, floor())
+    attrappe::verify_own(file, &sb)
 }
 
 fn flip(b: &mut [u8], bit: usize) {
@@ -201,7 +238,7 @@ proptest! {
                 let v = check(&file, &blocks);
                 prop_assert!(v.failed.is_empty() && v.unchecked.is_empty(), "{:?}", v);
                 prop_assert_eq!(v.pending, 2);
-                prop_assert!(v.earliest.is_some());
+                prop_assert!(v.earliest().is_some());
                 let read = DetachedFile::read(&file.to_bytes(), ots::FILE).unwrap();
                 prop_assert_eq!(&read, &file);
                 if let Some(json) = row.record.group_bytes(g).unwrap() {
@@ -229,13 +266,16 @@ proptest! {
         let mut chain_ops = r.tree.path(i).unwrap();
         let mut stamps = r.stamps.clone();
         let good = assemble(&row, g, &[RoundProof { chain: &chain_ops, stamps: &stamps }]).unwrap();
-        prop_assert!(check(&good, &blocks).earliest.is_some());
+        prop_assert!(check(&good, &blocks).earliest().is_some());
         let file = match what {
-            // the file or the field group changed: the checker starts from another digest
+            // the file or the field group changed: the checker hashes it and gets another digest. `verify` refuses
+            // the `.ots` for it; and the same operations run from that digest (what `ots verify` does) reach no block
             0 => {
                 let mut content = row.record.group_bytes(g).unwrap().unwrap_or_else(|| row.record.sha256.to_vec());
                 flip(&mut content, bit);
-                let digest = if g == Group::File { content.clone() } else { attrappe::sha(&content).to_vec() };
+                let digest: [u8; 32] = if g == Group::File { content.as_slice().try_into().unwrap() } else { attrappe::sha(&content) };
+                let sb: Vec<StoredBlock> = blocks.iter().map(|(h, a, b)| StoredBlock { height: *h, header: a, follow: b }).collect();
+                prop_assert_eq!(verify(&good, &digest, &sb), Err(ProofError::OtherFile));
                 Some(from_other_digest(&good, &digest))
             }
             1 => { flip(&mut row.nonces[g as usize], bit); assemble(&row, g, &[RoundProof { chain: &chain_ops, stamps: &stamps }]).ok() }
@@ -265,7 +305,7 @@ proptest! {
             }
         };
         if let Some(f) = file {
-            prop_assert!(check(&f, &blocks).earliest.is_none());
+            prop_assert!(check(&f, &blocks).earliest().is_none());
         }
     }
 }

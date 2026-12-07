@@ -6,6 +6,11 @@
 //! answers for that root (`calendar.rs`, upgrades merged in). A row in two rounds (second round after 48 h) gets both
 //! branches in one tree. Checking takes **the earliest fully checked confirmation** (by its proof instant, `date.rs`);
 //! a Bitcoin attestation whose stored block no longer checks is reported, never skipped (silent self-check, §5.9).
+//!
+//! Two rules are in the types, not left to callers: `verify` takes the digest of the file (or field group) being
+//! checked and refuses a `.ots` made for another one; and a [`Verdict`] with a failed stored block gives no date
+//! (`earliest()` is `None`), so a damaged or changed database never shows as „stamped“. The difficulty bound is
+//! always [`Floor::MAINNET`]; tests with mined headers use the crate-internal `verify_with`.
 
 use super::block::{BlockError, CheckedBlock, Floor};
 use super::date::proof_instant;
@@ -25,10 +30,25 @@ pub enum ProofError {
     Field(#[from] FieldError),
     #[error(transparent)]
     Ots(#[from] OtsError),
+    /// `assemble` without any round.
+    #[error("no round")]
+    NoRounds,
+    /// Round `i` has no calendar answer: its `.ots` would vouch for nothing.
+    #[error("round {0} has no calendar answer")]
+    NoStamps(usize),
+    /// The `.ots` was made for another file or field group than the one being checked.
+    #[error("proof is for another file")]
+    OtherFile,
 }
 
 /// The `.ots` of leaf `g` of `row` over `rounds`.
 pub fn assemble(row: &Row, g: Group, rounds: &[RoundProof]) -> Result<DetachedFile, ProofError> {
+    if rounds.is_empty() {
+        return Err(ProofError::NoRounds);
+    }
+    if let Some(i) = rounds.iter().position(|r| r.stamps.is_empty()) {
+        return Err(ProofError::NoStamps(i));
+    }
     let mut file = DetachedFile::new(row.record.group_digest(g)?);
     let to_row_root = row.group_path(g)?;
     for round in rounds {
@@ -55,8 +75,8 @@ pub struct StoredBlock<'a> {
 /// Result of checking a `.ots`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Verdict {
-    /// The earliest confirmation that checked fully: the proof's date comes from it (`date::proof_day`).
-    pub earliest: Option<CheckedBlock>,
+    /// The earliest confirmation that checked fully, whatever else failed; read it through [`Verdict::earliest`].
+    pub(crate) best: Option<CheckedBlock>,
     /// Bitcoin attestations whose stored block failed the check (database damaged or changed: say so loudly).
     pub failed: Vec<(u32, BlockError)>,
     /// Bitcoin attestations without a stored block yet (still being fetched).
@@ -65,8 +85,25 @@ pub struct Verdict {
     pub pending: usize,
 }
 
-/// Checks `file` against `blocks` with bound `floor` (the app: [`Floor::MAINNET`]).
-pub fn verify(file: &DetachedFile, blocks: &[StoredBlock], floor: Floor) -> Verdict {
+impl Verdict {
+    /// The confirmation the proof's date comes from (`date::proof_day`); `None` while any stored block fails the
+    /// check: then the proof is shown as damaged, never as „stamped“.
+    pub fn earliest(&self) -> Option<&CheckedBlock> {
+        self.best.as_ref().filter(|_| self.failed.is_empty())
+    }
+}
+
+/// Checks `file` for the file or field group with SHA-256 `digest` against the stored `blocks`, under
+/// [`Floor::MAINNET`].
+pub fn verify(file: &DetachedFile, digest: &[u8; 32], blocks: &[StoredBlock]) -> Result<Verdict, ProofError> {
+    verify_with(file, digest, blocks, Floor::MAINNET)
+}
+
+/// [`verify`] under another bound: only for tests that mine their own headers.
+pub(crate) fn verify_with(file: &DetachedFile, digest: &[u8; 32], blocks: &[StoredBlock], floor: Floor) -> Result<Verdict, ProofError> {
+    if file.digest() != digest {
+        return Err(ProofError::OtherFile);
+    }
     let mut v = Verdict::default();
     for (msg, att) in file.timestamp.attestations() {
         match att {
@@ -77,10 +114,10 @@ pub fn verify(file: &DetachedFile, blocks: &[StoredBlock], floor: Floor) -> Verd
                     v.unchecked.push(*height);
                 }
                 for b in stored {
-                    match CheckedBlock::recheck(b.height, b.header, b.follow, msg, floor) {
+                    match CheckedBlock::recheck_with(b.height, b.header, b.follow, msg, floor) {
                         Ok(c) => {
-                            if v.earliest.as_ref().is_none_or(|e| key(&c) < key(e)) {
-                                v.earliest = Some(c);
+                            if v.best.as_ref().is_none_or(|e| key(&c) < key(e)) {
+                                v.best = Some(c);
                             }
                         }
                         Err(e) => v.failed.push((*height, e)),
@@ -89,7 +126,7 @@ pub fn verify(file: &DetachedFile, blocks: &[StoredBlock], floor: Floor) -> Verd
             }
         }
     }
-    v
+    Ok(v)
 }
 
 /// Order of confirmations: proof instant, then height.

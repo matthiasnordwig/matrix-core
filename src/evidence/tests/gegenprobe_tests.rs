@@ -4,16 +4,19 @@
 //! against a simulated node (`ots_gegenprobe.py`); the client's `make_merkle_tree` must give our roots, the pinned
 //! row root included. The real `.ots` files of AP0/R3 (`fixtures/`) go through the same checks.
 //!
-//! Needs the client's venv: `MATRIX_OTS_PYTHON` (its `python`), default the venv of AP0 on the external SSD. Without
-//! it the test says so on stderr and checks only Matrix's side (CI has no venv; the Mac runs it before every commit
-//! in `evidence/`).
+//! Two tests: `generated_proofs_check_on_matrix_side` builds every proof and checks it with Matrix's own `verify`
+//! (always runs). `official_client_accepts_every_generated_proof` adds the client's checks; it needs the client's venv
+//! (`MATRIX_OTS_PYTHON`, its `python`; default the venv of AP0 on the external SSD), so it is `#[ignore]` with that
+//! reason — visible in every run as ignored, never skipped silently — and fails loudly when started without the venv.
+//! Required after changes in `evidence/` and before every release (`handbuch/arbeitsablauf.md` „Abnahme vor Release“):
+//! `python3 ../scripts/testlauf.py cargo --quelle <wer> -- -q -p matrix_core --lib evidence::tests::gegenprobe -- --ignored`.
 
 use std::path::{Path, PathBuf};
 
 use super::attrappe::{self, Calendar, Chain, Rng};
 use crate::evidence::fields::{hex, Group, Row};
 use crate::evidence::merkle::Tree;
-use crate::evidence::proof::{assemble, verify, RoundProof, StoredBlock};
+use crate::evidence::proof::{assemble, RoundProof, StoredBlock};
 
 const DEFAULT_PYTHON: &str = "/Volumes/externe SSD/matrix-auslagerung/worktrees/ap0-klaerungen/ots-venv/bin/python";
 
@@ -46,9 +49,9 @@ fn row_with_file(rng: &mut Rng) -> (Row, Vec<u8>) {
     (row, content)
 }
 
-#[test]
-fn official_client_accepts_every_generated_proof() {
-    let dir = std::env::temp_dir().join(format!("matrix-ots-gegenprobe-{}", std::process::id()));
+/// Every proof of the test built and checked by Matrix; the folder with the files and `manifest.json` for the client.
+fn write_proofs(tag: &str) -> (PathBuf, Out) {
+    let dir = std::env::temp_dir().join(format!("matrix-ots-gegenprobe-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let mut out = Out { dir: dir.clone(), files: Vec::new(), headers: Default::default(), trees: Vec::new() };
@@ -79,8 +82,8 @@ fn official_client_accepts_every_generated_proof() {
             for g in Group::ALL {
                 let file = assemble(row, g, &[RoundProof { chain: &path, stamps: &stamps }]).unwrap();
                 let blocks: Vec<StoredBlock> = stored.iter().map(|(h, a, b)| StoredBlock { height: *h, header: a, follow: b }).collect();
-                let v = verify(&file, &blocks, attrappe::floor());
-                assert_eq!(v.earliest.as_ref().map(|b| b.height()), heights.iter().min().copied());
+                let v = attrappe::verify_own(&file, &blocks);
+                assert_eq!(v.earliest().map(|b| b.height()), heights.iter().min().copied());
                 let body = row.record.group_bytes(g).unwrap().unwrap_or_else(|| content.clone());
                 out.file(&format!("r{round_no}-{i}-{g:?}.json"), &body, &file.to_bytes(), heights.iter().min().copied());
             }
@@ -108,11 +111,23 @@ fn official_client_accepts_every_generated_proof() {
     }
     let manifest = serde_json::json!({ "headers": out.headers, "files": out.files, "trees": out.trees });
     std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+    (dir, out)
+}
 
+#[test]
+fn generated_proofs_check_on_matrix_side() {
+    let (dir, out) = write_proofs("matrix");
+    assert!(out.files.iter().filter(|f| f["height"].is_u64()).count() >= 5 * (1 + 7));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "Gegenprobe mit dem offiziellen OpenTimestamps-Client: braucht dessen venv (MATRIX_OTS_PYTHON); Pflicht nach Änderungen in evidence/ und vor jedem Release"]
+fn official_client_accepts_every_generated_proof() {
     let Some(py) = python() else {
-        eprintln!("GEGENPROBE ÜBERSPRUNGEN: kein venv des OpenTimestamps-Clients ({DEFAULT_PYTHON} oder MATRIX_OTS_PYTHON)");
-        return;
+        panic!("Gegenprobe nicht möglich: kein venv des OpenTimestamps-Clients ({DEFAULT_PYTHON} oder MATRIX_OTS_PYTHON)");
     };
+    let (dir, out) = write_proofs("client");
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/evidence/tests/ots_gegenprobe.py");
     let run = std::process::Command::new(py).arg("-I").arg(&script).arg(&dir).output().unwrap();
     assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));

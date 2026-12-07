@@ -140,6 +140,18 @@ fn strict_reader_refuses_what_matrix_does_not_write() {
     assert_eq!(DetachedFile::read(&ok, ots::Limits { max_bytes: ok.len() - 1, max_ops: 10 }), Err(OtsError::TooLarge(ok.len() - 1)));
 }
 
+/// A calendar's answer for a commitment this proof does not contain is merged nowhere: the proof stays as it was.
+#[test]
+fn merge_at_ignores_an_answer_for_another_commitment() {
+    let mut rng = Rng(9);
+    let mut t = random_tree(&mut rng, vec![1; 32], 3);
+    let before = t.to_bytes();
+    let mut foreign = Timestamp::new(vec![2; 32]);
+    foreign.chain(&[Op::Sha256]).unwrap().attest(Attestation::Bitcoin { height: 1 });
+    assert_eq!(t.merge_at(&foreign), 0);
+    assert_eq!(t.to_bytes(), before);
+}
+
 #[test]
 fn stored_chain_round_trip() {
     let ops = vec![Op::Append(vec![1, 2]), Op::Sha256, Op::Prepend(vec![0; 300])];

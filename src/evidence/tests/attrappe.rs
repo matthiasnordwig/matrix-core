@@ -7,13 +7,19 @@ use sha2::{Digest, Sha256};
 
 use crate::evidence::block::{target, Floor, Header, FOLLOW};
 use crate::evidence::fields::{Device, Place, Record, Rest, Row};
-use crate::evidence::ots::{Attestation, Op, Timestamp};
+use crate::evidence::ots::{Attestation, DetachedFile, Op, Timestamp};
+use crate::evidence::proof::{verify_with, StoredBlock, Verdict};
 
 /// Easy target (regtest): about every second hash meets it.
 pub const EASY: u32 = 0x207f_ffff;
 
 pub fn floor() -> Floor {
     Floor::for_tests(EASY)
+}
+
+/// `verify` of the file the `.ots` was made for, under the easy bound.
+pub fn verify_own(file: &DetachedFile, blocks: &[StoredBlock]) -> Verdict {
+    verify_with(file, file.digest().try_into().unwrap(), blocks, floor()).unwrap()
 }
 
 /// Small deterministic random source (splitmix64).

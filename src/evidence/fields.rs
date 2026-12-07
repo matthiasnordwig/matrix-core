@@ -199,6 +199,11 @@ impl GroupValue {
     /// back as the same value on every build (serde_json rounds differently unless a crate feature is set).
     pub fn parse(g: Group, bytes: &[u8]) -> Result<Self, FieldError> {
         let o = Obj::read(bytes).ok_or(FieldError::Invalid)?;
+        // the version first: a group of a later format is „not supported“, whatever its keys
+        let v: u32 = o.num("v")?.ok_or(FieldError::Invalid)?;
+        if v != V1 {
+            return Err(FieldError::Version);
+        }
         let keys: &[&str] = match g {
             Group::File => return Err(FieldError::Invalid),
             Group::Path => &["path", "sha256", "v"],
@@ -215,7 +220,6 @@ impl GroupValue {
         fn need<T>(x: Option<T>) -> Result<T, FieldError> {
             x.ok_or(FieldError::Invalid)
         }
-        let v: u32 = need(o.num("v")?)?;
         let sha: String = need(o.text("sha256")?)?;
         let mut parsed = match g {
             Group::File => unreachable!(),
@@ -243,9 +247,6 @@ impl GroupValue {
                 },
             },
         };
-        if v != V1 {
-            return Err(FieldError::Version);
-        }
         let s = unhex(&sha).ok_or(FieldError::Invalid)?;
         match &mut parsed {
             GroupValue::Path { sha256, .. }

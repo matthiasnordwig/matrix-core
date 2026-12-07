@@ -10,7 +10,7 @@
 //! blocks under an easy test bound, then dated); `feldgruppen` one byte for the group (path, device, place, rest),
 //! then the JSON.
 
-use super::block::{check_block, CheckedBlock, Floor, Header};
+use super::block::{check_block_with, CheckedBlock, Floor, Header};
 use super::calendar::{read_answer, CalendarAnswer};
 use super::date::proof_day;
 use super::fields::{Group, GroupValue};
@@ -35,8 +35,9 @@ fn ots_lesen(data: &[u8]) -> usize {
         let Ok(f) = DetachedFile::read(data, ots::FILE) else { return 0 };
         assert_eq!(f.to_bytes(), data, "accepted .ots is not written back unchanged");
         assert!(f.timestamp.op_count() <= ots::FILE.max_ops);
-        let v = super::proof::verify(&f, &[], Floor::MAINNET);
-        assert!(v.earliest.is_none(), "a date without any stored block");
+        let digest: [u8; 32] = f.digest().try_into().expect("sha256 digest");
+        let v = super::proof::verify(&f, &digest, &[]).expect("own digest");
+        assert!(v.earliest().is_none(), "a date without any stored block");
         data.len()
     } else {
         let Ok(ops) = ots::decode_ops(data, ots::FILE) else { return 0 };
@@ -70,8 +71,8 @@ fn blockkopf(data: &[u8]) -> usize {
     let headers: Vec<Header> = rest.chunks_exact(80).map(|c| Header::from_bytes(c).expect("80 bytes")).collect();
     let Some(first) = headers.first() else { return 0 };
     let floor = Floor::for_tests(0x207f_ffff);
-    let Ok(b) = check_block(7, first.merkle_root(), &headers, &headers, floor) else { return 0 };
-    let again = CheckedBlock::recheck(7, &first.0, &b.follow_bytes(), first.merkle_root(), floor);
+    let Ok(b) = check_block_with(7, first.merkle_root(), &headers, &headers, floor) else { return 0 };
+    let again = CheckedBlock::recheck_with(7, &first.0, &b.follow_bytes(), first.merkle_root(), floor);
     assert_eq!(again.as_ref(), Ok(&b), "stored headers do not check again");
     for zone in ["UTC", "Europe/Berlin", "Pacific/Kiritimati", "Pacific/Pago_Pago"] {
         let d = proof_day(&b, zone).expect("bundled zone");

@@ -3,10 +3,11 @@
 //! bound** of the difficulty ([`Floor::MAINNET`], set once, never raised: older real blocks must keep passing), the
 //! 11 following headers (chained by the previous-block hash, each with work over the same bound) and the Merkle root
 //! = the result of the proof's operations. Only a [`CheckedBlock`] gives a date (`date.rs`); it exists only through
-//! [`check_block`] or [`CheckedBlock::recheck`], so "no date without 11 checked following blocks" holds by type.
+//! [`check_block`] or [`CheckedBlock::recheck`], so "no date without 11 checked following blocks" holds by type;
+//! both are fixed to [`Floor::MAINNET`] (an easier bound only crate-internally, for tests with mined headers).
 //!
 //! Byte orders: hashes as in the header (internal order); compared with the target as a little-endian number.
-//! Explorers deliver the header as 160 hex digits ([`Header::from_hex`], strict).
+//! Explorers deliver the header as 160 hex digits ([`Header::from_hex`], strict but for one line end).
 
 use sha2::{Digest, Sha256};
 
@@ -45,8 +46,10 @@ impl Header {
         Ok(Header(b.try_into().map_err(|_| BlockError::BadLength)?))
     }
 
-    /// Exactly 160 hex digits (either case), nothing else — an explorer's `/block/<hash>/header` answer.
+    /// Exactly 160 hex digits (either case) — an explorer's `/block/<hash>/header` answer. One line end after them
+    /// (`\n` or `\r\n`, as some explorers and proxies add) is cut off; any other byte, before, inside or after, is refused.
     pub fn from_hex(text: &[u8]) -> Result<Self, BlockError> {
+        let text = text.strip_suffix(b"\r\n").or_else(|| text.strip_suffix(b"\n")).unwrap_or(text);
         if text.len() != 160 {
             return Err(BlockError::BadLength);
         }
@@ -123,19 +126,20 @@ pub fn target(bits: u32) -> Option<[u8; 32]> {
     (t != [0u8; 32]).then_some(t)
 }
 
-/// Lower bound of the difficulty, as the easiest accepted target in compact form.
+/// Lower bound of the difficulty, as the easiest accepted target in compact form. Crate-internal: the public checks
+/// are fixed to [`Floor::MAINNET`]; only tests in this crate mine headers under an easier bound (`*_with`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Floor(u32);
+pub(crate) struct Floor(u32);
 
 impl Floor {
     /// **Fixed, never raised** (plan §5.9): about a tenth of the difficulty when it was set (2026-12-07, block
     /// 979 202 had 1.45 × 10¹⁴; this target is difficulty 1.41 × 10¹³, last met by real blocks in early 2020).
     /// Raising it would fail older real proofs in the self-check; a block with this much work costs more than any
     /// proof is worth to fake.
-    pub const MAINNET: Floor = Floor(0x1714_0000);
+    pub(crate) const MAINNET: Floor = Floor(0x1714_0000);
 
     /// Another bound, for tests that mine their own headers (the app always uses [`Floor::MAINNET`]).
-    pub fn for_tests(bits: u32) -> Self {
+    pub(crate) fn for_tests(bits: u32) -> Self {
         assert!(target(bits).is_some(), "invalid bits");
         Floor(bits)
     }
@@ -168,7 +172,11 @@ impl CheckedBlock {
     }
 
     /// Checks stored headers again (no network): `header` and `follow` (880 bytes) as saved, against `msg`.
-    pub fn recheck(height: u32, header: &[u8], follow: &[u8], msg: &[u8], floor: Floor) -> Result<Self, BlockError> {
+    pub fn recheck(height: u32, header: &[u8], follow: &[u8], msg: &[u8]) -> Result<Self, BlockError> {
+        Self::recheck_with(height, header, follow, msg, Floor::MAINNET)
+    }
+
+    pub(crate) fn recheck_with(height: u32, header: &[u8], follow: &[u8], msg: &[u8], floor: Floor) -> Result<Self, BlockError> {
         let header = Header::from_bytes(header)?;
         if !follow.len().is_multiple_of(80) {
             return Err(BlockError::BadLength);
@@ -180,7 +188,11 @@ impl CheckedBlock {
 
 /// The block at `height` that the proof's operations end in (`msg`), from two explorers: each gave the block and
 /// the 11 following headers in height order. Both must agree; work, bound, chain and Merkle root are checked.
-pub fn check_block(height: u32, msg: &[u8], from_a: &[Header], from_b: &[Header], floor: Floor) -> Result<CheckedBlock, BlockError> {
+pub fn check_block(height: u32, msg: &[u8], from_a: &[Header], from_b: &[Header]) -> Result<CheckedBlock, BlockError> {
+    check_block_with(height, msg, from_a, from_b, Floor::MAINNET)
+}
+
+pub(crate) fn check_block_with(height: u32, msg: &[u8], from_a: &[Header], from_b: &[Header], floor: Floor) -> Result<CheckedBlock, BlockError> {
     if from_a != from_b {
         return Err(BlockError::ExplorersDisagree);
     }
