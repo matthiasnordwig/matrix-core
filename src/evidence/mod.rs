@@ -11,6 +11,8 @@
 //! - `block.rs`: header, proof of work, the fixed lower bound of the difficulty, the 11 following blocks.
 //! - `date.rs`: the one date function `proof_day`.
 //! - `proof.rs`: a leaf's `.ots` over its rounds; checking a `.ots` against stored headers.
+//! - `keys.rs`: the fixed evidence key with versions (procedure only; the secrets come from the app repo).
+//! - `stored.rs`: a row's record and nonces as stored (canonical field groups, nonces as hex).
 //! - `fuzz.rs`: entries of the fuzz targets `ots`, `kalender`, `blockkopf`, `feldgruppen`.
 
 pub mod block;
@@ -18,9 +20,11 @@ pub mod calendar;
 pub mod date;
 pub mod fields;
 pub mod fuzz;
+pub mod keys;
 pub mod merkle;
 pub mod ots;
 pub mod proof;
+pub mod stored;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -1,0 +1,176 @@
+//! CRUD for `evidence` (schema_v92): one row per stamped version of a file, its record and nonces sealed with the
+//! fixed evidence key (`evidence/keys.rs`, `evidence/stored.rs`). Rounds and their paths: `evidence_rounds.rs`.
+//!
+//! Invariants: the same file version with the same record is one row (`UNIQUE (sha256, meta_sha256)`); a file has at
+//! most one *open* version — a newer one replaces it while nothing was sent (plan 5.2 „ständig geänderte Dateien“);
+//! a version that was sent or stamped stays and points to the newer one (`superseded_by`). Nothing here deletes a sent
+//! or stamped row.
+
+use rusqlite::{params, OptionalExtension};
+
+use super::models::{EvidenceCounts, EvidenceInfo, NewEvidence};
+use super::{CoreError, Database, Result};
+use crate::evidence::fields::{hex, Row};
+use crate::evidence::keys::EvidenceKeys;
+use crate::evidence::stored;
+
+pub(super) fn err(e: impl std::fmt::Display) -> CoreError {
+    CoreError::Evidence(e.to_string())
+}
+
+pub(super) const INFO_COLUMNS: &str =
+    "id, sha256, byte_size, device_id, document_id, context_id, superseded_by, why, seen_at, state";
+
+pub(super) fn info(r: &rusqlite::Row) -> rusqlite::Result<EvidenceInfo> {
+    Ok(EvidenceInfo {
+        id: r.get(0)?,
+        sha256: r.get(1)?,
+        byte_size: r.get(2)?,
+        device_id: r.get(3)?,
+        document_id: r.get(4)?,
+        context_id: r.get(5)?,
+        superseded_by: r.get(6)?,
+        why: r.get(7)?,
+        seen_at: r.get(8)?,
+        state: r.get(9)?,
+    })
+}
+
+impl Database {
+    /// Stores a file version to stamp (state `open`). `None` when the same version with the same record is already
+    /// there. An open version of the same document with another content is replaced; sent or stamped versions of it
+    /// point to the new one.
+    pub fn add_evidence(&self, keys: &EvidenceKeys, e: &NewEvidence) -> Result<Option<i64>> {
+        let record = &e.row.record;
+        let sha = hex(&record.sha256);
+        let meta = hex(&record.meta_sha256().map_err(err)?);
+        let record_text = stored::record_text(record).map_err(err)?;
+        let nonces_text = stored::nonces_text(&e.row.nonces);
+        self.in_savepoint("add_evidence", || {
+            let known: Option<i64> = self
+                .conn
+                .query_row("SELECT id FROM evidence WHERE sha256 = ?1 AND meta_sha256 = ?2", params![sha, meta], |r| r.get(0))
+                .optional()?;
+            if known.is_some() {
+                return Ok(None);
+            }
+            if let Some(doc) = e.document_id {
+                // open rows are in no round and no case: replaced, not kept
+                self.conn.execute("DELETE FROM evidence WHERE document_id = ?1 AND state = 'open' AND sha256 <> ?2", params![doc, sha])?;
+            }
+            self.conn.execute(
+                "INSERT INTO evidence (sha256, byte_size, meta_sha256, meta_enc, nonces_enc, device_id, document_id,
+                     context_id, root_id, why, seen_at, state, key_gen)
+                 VALUES (?1, ?2, ?3, '', '', ?4, ?5, ?6, ?7, ?8, ?9, 'open', ?10)",
+                params![
+                    sha,
+                    record.rest.size as i64,
+                    meta,
+                    record.device.device_id,
+                    e.document_id,
+                    e.context_id,
+                    e.root_id,
+                    e.why.as_str(),
+                    e.seen_at,
+                    keys.current()
+                ],
+            )?;
+            let id = self.conn.last_insert_rowid();
+            let (version, meta_enc) = keys.seal("evidence", "meta_enc", id, &record_text);
+            let (_, nonces_enc) = keys.seal("evidence", "nonces_enc", id, &nonces_text);
+            self.conn.execute(
+                "UPDATE evidence SET meta_enc = ?1, nonces_enc = ?2, key_gen = ?3 WHERE id = ?4",
+                params![meta_enc, nonces_enc, version, id],
+            )?;
+            if let Some(doc) = e.document_id {
+                self.conn.execute(
+                    "UPDATE evidence SET superseded_by = ?1
+                     WHERE document_id = ?2 AND id <> ?1 AND sha256 <> ?3 AND superseded_by IS NULL",
+                    params![id, doc, sha],
+                )?;
+            }
+            Ok(Some(id))
+        })
+    }
+
+    /// The open columns of one row.
+    pub fn evidence_info(&self, id: i64) -> Result<Option<EvidenceInfo>> {
+        Ok(self
+            .conn
+            .query_row(&format!("SELECT {INFO_COLUMNS} FROM evidence WHERE id = ?1"), [id], info)
+            .optional()?)
+    }
+
+    /// The row's record and nonces, opened.
+    pub fn evidence_row(&self, keys: &EvidenceKeys, id: i64) -> Result<Row> {
+        let (version, meta, nonces): (u32, String, String) = self
+            .conn
+            .query_row("SELECT key_gen, meta_enc, nonces_enc FROM evidence WHERE id = ?1", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()?
+            .ok_or_else(|| CoreError::NotFound(format!("evidence {id}")))?;
+        let meta = keys.open(version, "evidence", "meta_enc", id, &meta).map_err(err)?;
+        let nonces = keys.open(version, "evidence", "nonces_enc", id, &nonces).map_err(err)?;
+        stored::read_row(&meta, &nonces).map_err(err)
+    }
+
+    /// Open rows in the order they came (the order of a round's leaves), at most `limit`.
+    pub fn open_evidence(&self, limit: i64) -> Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare("SELECT id FROM evidence WHERE state = 'open' ORDER BY id LIMIT ?1")?;
+        let ids = stmt.query_map([limit], |r| r.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()?;
+        Ok(ids)
+    }
+
+    /// The versions stamped (or on their way) for a document, newest first.
+    pub fn evidence_of_document(&self, document_id: i64) -> Result<Vec<EvidenceInfo>> {
+        let mut stmt = self.conn.prepare(&format!("SELECT {INFO_COLUMNS} FROM evidence WHERE document_id = ?1 ORDER BY id DESC"))?;
+        let rows = stmt.query_map([document_id], info)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Whether a file hash has any row (vormerken skips known content quickly).
+    pub fn evidence_has_sha(&self, sha256: &str) -> Result<bool> {
+        Ok(self.conn.query_row("SELECT EXISTS (SELECT 1 FROM evidence WHERE sha256 = ?1)", [sha256], |r| r.get(0))?)
+    }
+
+    /// Rows by state, and rounds still waiting.
+    pub fn evidence_counts(&self) -> Result<EvidenceCounts> {
+        let mut c = EvidenceCounts::default();
+        let mut stmt = self.conn.prepare("SELECT state, COUNT(*) FROM evidence GROUP BY state")?;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+            let (state, n) = row?;
+            match state.as_str() {
+                "open" => c.open = n,
+                "sent" => c.sent = n,
+                _ => c.stamped = n,
+            }
+        }
+        c.rounds_waiting = self.conn.query_row(
+            "SELECT COUNT(*) FROM stamp_rounds WHERE state IN ('pending', 'confirming')",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(c)
+    }
+
+    /// Deletes a proof the user chose to delete. Refused while a case shows it; the version chain is relinked first
+    /// (a row pointing to it points to its successor).
+    pub fn delete_evidence(&self, id: i64) -> Result<bool> {
+        self.in_savepoint("delete_evidence", || {
+            let in_case: bool = self
+                .conn
+                .query_row("SELECT EXISTS (SELECT 1 FROM evidence_case_items WHERE evidence_id = ?1)", [id], |r| r.get(0))?;
+            if in_case {
+                return Ok(false);
+            }
+            let next: Option<i64> = self
+                .conn
+                .query_row("SELECT superseded_by FROM evidence WHERE id = ?1", [id], |r| r.get(0))
+                .optional()?
+                .flatten();
+            self.conn.execute("UPDATE evidence SET superseded_by = ?1 WHERE superseded_by = ?2", params![next, id])?;
+            Ok(self.conn.execute("DELETE FROM evidence WHERE id = ?1", [id])? == 1)
+        })
+    }
+}

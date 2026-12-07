@@ -1,0 +1,233 @@
+//! Tests for `evidence.rs`, `evidence_rounds.rs`, `evidence_cases.rs` (schema_v92): the migration from v91 keeps every
+//! table and adds the five; a proof outlives its document and collection (never a cascade from elsewhere); what is
+//! stored reads back exactly (property, also the leaves), sealed values open only in their own row and column and with
+//! their key version; one open version per file; a round marks its rows sent, `complete` stamped; the 48-h second
+//! round picks only rows whose one round still waits; deleting a proof is refused while a case shows it; the ledger's
+//! refunded transactions only grow.
+
+use std::collections::BTreeMap;
+
+use proptest::prelude::*;
+use rusqlite::Connection;
+
+use crate::db::models::*;
+use crate::db::Database;
+use crate::evidence::keys::{EvidenceKeys, KeyError};
+use crate::evidence::tests::attrappe::{self, Rng};
+
+fn keys() -> EvidenceKeys {
+    EvidenceKeys::new([(1, &[7u8; 32][..])]).unwrap()
+}
+
+fn context(db: &Database, name: &str) -> i64 {
+    db.create_context(&NewContext { name: name.into(), chunking_strategy: "structural".into(), ..Default::default() })
+        .unwrap()
+        .id
+}
+
+fn document(db: &Database, ctx: i64, name: &str) -> i64 {
+    db.create_document(&NewDocument {
+        context_id: ctx,
+        name: name.into(),
+        zip_entry: None,
+        byte_size: None,
+        page_count: None,
+        content_hash: None,
+        extracted_text: Some(format!("text of {name}")),
+    })
+    .unwrap()
+    .id
+}
+
+fn new(rng: &mut Rng, doc: Option<i64>, ctx: Option<i64>) -> NewEvidence {
+    NewEvidence { row: attrappe::row(rng), document_id: doc, context_id: ctx, root_id: None, why: EvidenceWhy::New, seen_at: 5 }
+}
+
+fn round(root: u8, paths: Vec<(i64, Vec<u8>)>, sent_at: i64) -> NewRound {
+    let mut calendars = BTreeMap::new();
+    calendars.insert("https://alice.example".to_string(), vec![0xf0, 1, 9, 0]);
+    NewRound { root: [root; 32], sent_at, calendars, paths }
+}
+
+#[test]
+fn migration_from_v91_adds_the_tables() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    Database::migrate_until(&mut conn, 91).unwrap();
+    conn.execute("INSERT INTO contexts (name, chunking_strategy) VALUES ('a', 'structural')", []).unwrap();
+    drop(conn);
+    let db = Database::open_in_memory().unwrap();
+    for t in ["evidence", "stamp_rounds", "evidence_proofs", "evidence_cases", "evidence_case_items"] {
+        let n: i64 = db.conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1", [t], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1, "{t}");
+    }
+    let mut conn = Connection::open_in_memory().unwrap();
+    Database::migrate_until(&mut conn, 91).unwrap();
+    conn.execute("INSERT INTO contexts (name, chunking_strategy) VALUES ('a', 'structural')", []).unwrap();
+    Database::migrate_until(&mut conn, 92).unwrap();
+    let n: i64 = conn.query_row("SELECT COUNT(*) FROM contexts", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 1);
+}
+
+#[test]
+fn proofs_outlive_document_and_collection() {
+    let db = Database::open_in_memory().unwrap();
+    let k = keys();
+    let ctx = context(&db, "c");
+    let doc = document(&db, ctx, "a.txt");
+    let mut rng = Rng(1);
+    let id = db.add_evidence(&k, &new(&mut rng, Some(doc), Some(ctx))).unwrap().unwrap();
+    db.record_round(&k, &round(1, vec![(id, vec![0x08])], 10)).unwrap();
+    db.delete_document(doc).unwrap();
+    let info = db.evidence_info(id).unwrap().unwrap();
+    assert_eq!((info.document_id, info.state.as_str()), (None, "sent"));
+    db.delete_context(ctx).unwrap();
+    assert!(db.evidence_info(id).unwrap().is_some());
+    assert_eq!(db.proofs_of(&k, id).unwrap().len(), 1);
+}
+
+#[test]
+fn sealed_values_open_only_in_place_and_with_their_version() {
+    let db = Database::open_in_memory().unwrap();
+    let k = keys();
+    let mut rng = Rng(2);
+    let a = db.add_evidence(&k, &new(&mut rng, None, None)).unwrap().unwrap();
+    let b = db.add_evidence(&k, &new(&mut rng, None, None)).unwrap().unwrap();
+    // a's record copied into b's row does not open
+    db.conn.execute("UPDATE evidence SET meta_enc = (SELECT meta_enc FROM evidence WHERE id = ?1) WHERE id = ?2", [a, b]).unwrap();
+    assert!(matches!(db.evidence_row(&k, b), Err(crate::db::CoreError::Evidence(_))));
+    // a build without the version: named, not guessed
+    let other = EvidenceKeys::new([(2, &[9u8; 32][..])]).unwrap();
+    assert!(db.evidence_row(&other, a).unwrap_err().to_string().contains(&KeyError::UnknownVersion(1).to_string()));
+    // a newer version seals new values; the old ones still open
+    let both = EvidenceKeys::new([(1, &[7u8; 32][..]), (2, &[9u8; 32][..])]).unwrap();
+    let c = db.add_evidence(&both, &new(&mut rng, None, None)).unwrap().unwrap();
+    let gens: Vec<u32> = [a, c].iter().map(|id| db.conn.query_row("SELECT key_gen FROM evidence WHERE id = ?1", [id], |r| r.get(0)).unwrap()).collect();
+    assert_eq!(gens, vec![1, 2]);
+    assert!(db.evidence_row(&both, a).is_ok() && db.evidence_row(&both, c).is_ok());
+    assert_eq!(EvidenceKeys::new([(1, &[1u8; 31][..])]).unwrap_err(), KeyError::Short(1));
+    assert_eq!(EvidenceKeys::new([(1, &[1u8; 32][..]), (1, &[2u8; 32][..])]).unwrap_err(), KeyError::Duplicate(1));
+    assert_eq!(EvidenceKeys::new(std::iter::empty()).unwrap_err(), KeyError::NoKey);
+}
+
+#[test]
+fn one_open_version_per_file_and_older_ones_point_to_the_new() {
+    let db = Database::open_in_memory().unwrap();
+    let k = keys();
+    let ctx = context(&db, "c");
+    let doc = document(&db, ctx, "a.txt");
+    let mut rng = Rng(3);
+    let first = db.add_evidence(&k, &new(&mut rng, Some(doc), Some(ctx))).unwrap().unwrap();
+    let second = db.add_evidence(&k, &new(&mut rng, Some(doc), Some(ctx))).unwrap().unwrap();
+    assert!(db.evidence_info(first).unwrap().is_none(), "the open version was replaced");
+    db.record_round(&k, &round(1, vec![(second, vec![])], 10)).unwrap();
+    let third = db.add_evidence(&k, &new(&mut rng, Some(doc), Some(ctx))).unwrap().unwrap();
+    assert_eq!(db.evidence_info(second).unwrap().unwrap().superseded_by, Some(third));
+    assert_eq!(db.evidence_of_document(doc).unwrap().iter().map(|e| e.id).collect::<Vec<_>>(), vec![third, second]);
+    // the same version again is no new row
+    let mut again = new(&mut Rng(3), Some(doc), Some(ctx));
+    again.row = db.evidence_row(&k, third).unwrap();
+    assert_eq!(db.add_evidence(&k, &again).unwrap(), None);
+}
+
+#[test]
+fn rounds_move_rows_from_open_to_stamped() {
+    let db = Database::open_in_memory().unwrap();
+    let k = keys();
+    let mut rng = Rng(4);
+    let ids: Vec<i64> = (0..3).map(|_| db.add_evidence(&k, &new(&mut rng, None, None)).unwrap().unwrap()).collect();
+    assert_eq!(db.open_evidence(10).unwrap(), ids);
+    let r = db.record_round(&k, &round(2, ids[..2].iter().map(|i| (*i, vec![0x08, 0x08])).collect(), 100)).unwrap();
+    assert_eq!(db.open_evidence(10).unwrap(), vec![ids[2]]);
+    assert_eq!(db.evidence_counts().unwrap(), EvidenceCounts { open: 1, sent: 2, stamped: 0, rounds_waiting: 1 });
+    let mut s = db.stamp_round(&k, r).unwrap();
+    assert_eq!(db.round_by_root(&[2; 32]).unwrap(), Some(r));
+    s.state = "complete".into();
+    s.block_height = Some(900_000);
+    s.calendars.insert("https://bob.example".into(), vec![1, 2, 3]);
+    db.update_round(&k, &s).unwrap();
+    assert_eq!(db.stamp_round(&k, r).unwrap(), s);
+    assert_eq!(db.stamped_evidence().unwrap(), ids[..2].to_vec());
+    assert_eq!(db.proofs_of(&k, ids[0]).unwrap()[0].1, vec![0x08, 0x08]);
+    assert_eq!(db.round_infos_of(ids[1]).unwrap()[0].block_height, Some(900_000));
+}
+
+#[test]
+fn second_round_takes_rows_whose_only_round_still_waits() {
+    let db = Database::open_in_memory().unwrap();
+    let k = keys();
+    let mut rng = Rng(5);
+    let ids: Vec<i64> = (0..4).map(|_| db.add_evidence(&k, &new(&mut rng, None, None)).unwrap().unwrap()).collect();
+    let old = db.record_round(&k, &round(1, vec![(ids[0], vec![]), (ids[1], vec![])], 100)).unwrap();
+    db.record_round(&k, &round(2, vec![(ids[2], vec![])], 500)).unwrap();
+    let mut confirming = db.stamp_round(&k, old).unwrap();
+    assert_eq!(db.evidence_for_second_round(200).unwrap(), vec![ids[0], ids[1]]);
+    // a row already in a second round is not taken again
+    db.record_round(&k, &round(3, vec![(ids[1], vec![])], 300)).unwrap();
+    assert_eq!(db.evidence_for_second_round(200).unwrap(), vec![ids[0]]);
+    // a round whose block is known is no longer waiting for a calendar
+    confirming.state = "confirming".into();
+    db.update_round(&k, &confirming).unwrap();
+    assert!(db.evidence_for_second_round(200).unwrap().is_empty());
+}
+
+#[test]
+fn delete_is_refused_while_a_case_shows_the_proof() {
+    let db = Database::open_in_memory().unwrap();
+    let k = keys();
+    let mut rng = Rng(6);
+    let a = db.add_evidence(&k, &new(&mut rng, None, None)).unwrap().unwrap();
+    let b = db.add_evidence(&k, &new(&mut rng, None, None)).unwrap().unwrap();
+    let c = db.add_evidence(&k, &new(&mut rng, None, None)).unwrap().unwrap();
+    db.conn.execute("UPDATE evidence SET superseded_by = ?1 WHERE id = ?2", [b, a]).unwrap();
+    db.conn.execute("UPDATE evidence SET superseded_by = ?1 WHERE id = ?2", [c, b]).unwrap();
+    let case = db.create_evidence_case(&k, "u-1", "Case", 1).unwrap();
+    db.conn
+        .execute("INSERT INTO evidence_case_items (case_id, evidence_id, shown_enc, position) VALUES (?1, ?2, 'x', 0)", [case, c])
+        .unwrap();
+    assert!(!db.delete_evidence(c).unwrap());
+    assert!(db.delete_evidence(b).unwrap());
+    assert_eq!(db.evidence_info(a).unwrap().unwrap().superseded_by, Some(c), "chain relinked");
+}
+
+#[test]
+fn ledger_fields_round_trip_and_refunds_only_grow() {
+    let db = Database::open_in_memory().unwrap();
+    let k = keys();
+    db.create_evidence_case(&k, "u-1", "Case", 1).unwrap();
+    let mut c = CasePaidRow {
+        uuid: "u-1".into(),
+        paid: Some("single".into()),
+        transaction_id: Some("t1".into()),
+        receipt: Some("jws".into()),
+        paid_at_ms: Some(42),
+        paid_items: vec!["aa".into(), "bb".into()],
+        refunded_transactions: vec!["t0".into()],
+    };
+    assert!(db.save_case_paid(&c).unwrap());
+    assert_eq!(db.case_paid("u-1").unwrap().unwrap(), c);
+    c.refunded_transactions = vec!["t1".into()];
+    c.paid = None;
+    db.save_case_paid(&c).unwrap();
+    assert_eq!(db.case_paid("u-1").unwrap().unwrap().refunded_transactions, vec!["t0".to_string(), "t1".to_string()]);
+    assert!(!db.save_case_paid(&CasePaidRow { uuid: "nope".into(), ..Default::default() }).unwrap());
+    assert_eq!(db.cases_paid().unwrap().len(), 1);
+}
+
+proptest! {
+    #![proptest_config(crate::props::config())]
+
+    /// Whatever is stored reads back as the same row, with the same leaves, whatever the record holds.
+    #[test]
+    fn stored_rows_read_back_with_the_same_leaves(seed: u64, n in 1usize..8) {
+        let db = Database::open_in_memory().unwrap();
+        let k = keys();
+        let mut rng = Rng(seed);
+        for _ in 0..n {
+            let e = new(&mut rng, None, None);
+            let Some(id) = db.add_evidence(&k, &e).unwrap() else { continue };
+            let back = db.evidence_row(&k, id).unwrap();
+            prop_assert_eq!(&back, &e.row);
+            prop_assert_eq!(back.root().unwrap(), e.row.root().unwrap());
+        }
+    }
+}

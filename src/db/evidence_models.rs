@@ -1,0 +1,121 @@
+//! Row types of the timestamp proofs (schema_v92, `evidence.rs`, `evidence_rounds.rs`, `evidence_cases.rs`).
+//! Encrypted columns appear here opened; the database layer seals and opens them with the caller's
+//! [`crate::evidence::keys::EvidenceKeys`].
+
+use std::collections::BTreeMap;
+
+use crate::evidence::fields::Row;
+
+/// Why a file version was stamped (`evidence.why`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceWhy {
+    /// Already in Matrix when stamping was switched on.
+    Existing,
+    New,
+    Changed,
+    /// Taken in Matrix (camera, recording).
+    Capture,
+}
+
+impl EvidenceWhy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EvidenceWhy::Existing => "existing",
+            EvidenceWhy::New => "new",
+            EvidenceWhy::Changed => "changed",
+            EvidenceWhy::Capture => "capture",
+        }
+    }
+}
+
+/// A file version to stamp.
+#[derive(Debug, Clone)]
+pub struct NewEvidence {
+    pub row: Row,
+    pub document_id: Option<i64>,
+    pub context_id: Option<i64>,
+    pub root_id: Option<i64>,
+    pub why: EvidenceWhy,
+    /// Device time in ms (a statement; the date comes from the block).
+    pub seen_at: i64,
+}
+
+/// The open columns of an `evidence` row.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct EvidenceInfo {
+    pub id: i64,
+    pub sha256: String,
+    pub byte_size: i64,
+    pub device_id: String,
+    pub document_id: Option<i64>,
+    pub context_id: Option<i64>,
+    pub superseded_by: Option<i64>,
+    pub why: String,
+    pub seen_at: i64,
+    /// open | sent | stamped
+    pub state: String,
+}
+
+/// A round to record: its root, the calendars' answers and each row's path to the root.
+#[derive(Debug, Clone)]
+pub struct NewRound {
+    pub root: [u8; 32],
+    pub sent_at: i64,
+    /// Calendar address → its timestamp from the root (`ots::Timestamp::to_bytes`).
+    pub calendars: BTreeMap<String, Vec<u8>>,
+    /// Evidence id → path from the row's root to the round's root (`ots::encode_ops`).
+    pub paths: Vec<(i64, Vec<u8>)>,
+}
+
+/// A stored round, calendars opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StampRound {
+    pub id: i64,
+    pub root: [u8; 32],
+    pub leaves: i64,
+    pub sent_at: i64,
+    pub calendars: BTreeMap<String, Vec<u8>>,
+    /// pending | confirming | complete | failed
+    pub state: String,
+    pub block_height: Option<u32>,
+    pub block_header: Option<Vec<u8>>,
+    pub follow_headers: Option<Vec<u8>>,
+    pub confirmed_by: i64,
+    pub checked_at: Option<i64>,
+    pub tries: i64,
+}
+
+/// The open columns of a round (what `evidence_status` may read without a key).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoundInfo {
+    pub id: i64,
+    pub sent_at: i64,
+    pub state: String,
+    pub block_height: Option<u32>,
+    pub block_header: Option<Vec<u8>>,
+    pub follow_headers: Option<Vec<u8>>,
+    pub confirmed_by: i64,
+}
+
+/// Counts for the status line and `evidence_status`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct EvidenceCounts {
+    pub open: i64,
+    pub sent: i64,
+    pub stamped: i64,
+    /// Rounds still waiting for a calendar or the following blocks.
+    pub rounds_waiting: i64,
+}
+
+/// The paid fields of a case (`evidence_cases`), the purchase ledger's row.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CasePaidRow {
+    pub uuid: String,
+    pub paid: Option<String>,
+    pub transaction_id: Option<String>,
+    pub receipt: Option<String>,
+    pub paid_at_ms: Option<i64>,
+    pub paid_items: Vec<String>,
+    pub refunded_transactions: Vec<String>,
+}

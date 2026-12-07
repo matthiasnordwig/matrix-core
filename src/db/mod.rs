@@ -15,7 +15,8 @@
 //! `kind` CHECK, which SQLite cannot ALTER; `schema_v51.sql`/`schema_v52.sql`
 //! are deliberate no-ops); v75 fills sender, date and folder of existing documents
 //! (`doc_meta.rs`); v90 rebuilds `contexts` so a collection's number is never given again; v91 links each place
-//! to its root by path (`source_roots.rs::root_for`).
+//! to its root by path (`source_roots.rs::root_for`); v92 adds the timestamp proofs (`evidence*.rs`, never removed by a
+//! cascade from documents or collections).
 //! Repository methods live in the sibling files as `impl Database` blocks; all row types live in `models.rs`.
 
 use std::path::Path;
@@ -63,6 +64,10 @@ mod source_files;
 mod source_roots;
 pub use source_roots::{rewrite_prefix, root_for};
 mod hashed_files;
+mod evidence;
+mod evidence_rounds;
+mod evidence_cases;
+mod evidence_models;
 mod places;
 #[cfg(test)]
 mod places_tests;
@@ -116,6 +121,9 @@ pub enum CoreError {
     NotFound(String),
     #[error("invalid pool membership: {0}")]
     InvalidPoolMembers(String),
+    /// A timestamp proof that does not open or read (key version missing, value changed, wrong form).
+    #[error("evidence: {0}")]
+    Evidence(String),
     #[error("this data folder was written by a newer version of Matrix (database version {found}, this program reads up to {supported}): please update Matrix; nothing was changed")]
     NewerDatabase { found: i64, supported: i64 },
     #[error("invalid state: {0}")]
@@ -279,6 +287,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("schema_v89.sql"),
     include_str!("schema_v90.sql"),
     include_str!("schema_v91.sql"),
+    include_str!("schema_v92.sql"),
 ];
 
 /// The embedded database handle. Repository methods are implemented across the
@@ -475,3 +484,5 @@ mod media_migration_tests;
 mod place_scene_tests;
 #[cfg(test)]
 mod saved_scope_tests;
+#[cfg(test)]
+mod evidence_tests;
