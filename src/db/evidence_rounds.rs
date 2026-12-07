@@ -65,6 +65,15 @@ impl Database {
         self.rounds_where(keys, "state IN ('pending', 'confirming')")
     }
 
+    /// Rounds to ask the calendars again: waiting ones, and complete ones with fewer than two confirming calendars
+    /// sent at or after `since` (unix s; plan 5.9: upgrading goes on until two calendars confirmed, for 14 days).
+    pub fn rounds_to_upgrade(&self, keys: &EvidenceKeys, since: i64) -> Result<Vec<StampRound>> {
+        self.rounds_where(
+            keys,
+            &format!("state IN ('pending', 'confirming') OR (state = 'complete' AND confirmed_by < 2 AND sent_at >= {since})"),
+        )
+    }
+
     /// One round, calendars opened.
     pub fn stamp_round(&self, keys: &EvidenceKeys, id: i64) -> Result<StampRound> {
         self.rounds_where(keys, &format!("id = {id}"))?

@@ -6,3 +6,4 @@ mod baum_tests;
 mod block_date_tests;
 mod gegenprobe_tests;
 mod ots_tests;
+mod r3_bestaetigt_tests;

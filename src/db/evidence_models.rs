@@ -119,3 +119,15 @@ pub struct CasePaidRow {
     pub paid_items: Vec<String>,
     pub refunded_transactions: Vec<String>,
 }
+
+/// A file with a hash and no proof yet (`Database::evidence_candidates`): a place of a document or a hashed file
+/// without reader.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvidenceCandidate {
+    pub document_id: Option<i64>,
+    pub context_id: i64,
+    pub root_id: Option<i64>,
+    pub path: String,
+    pub sha256: String,
+    pub byte_size: i64,
+}

@@ -213,6 +213,28 @@ fn ledger_fields_round_trip_and_refunds_only_grow() {
     assert_eq!(db.cases_paid().unwrap().len(), 1);
 }
 
+#[test]
+fn candidates_are_files_with_a_hash_and_no_proof() {
+    let db = Database::open_in_memory().unwrap();
+    let k = keys();
+    let ctx = context(&db, "c");
+    let doc = document(&db, ctx, "old.txt");
+    for (p, h) in [("/a/x.bin", "aa"), ("/a/y.bin", "bb"), ("/a/z.bin", "aa")] {
+        db.record_hashed_file(&HashedFile { context_id: ctx, root_id: None, path: p.into(), byte_size: 3, mtime_ns: 1, sha256: h.into(), missing_since: None })
+            .unwrap();
+    }
+    let c = db.evidence_candidates(10).unwrap();
+    assert_eq!(c.iter().map(|c| c.path.as_str()).collect::<Vec<_>>(), vec!["/a/x.bin", "/a/y.bin", "/a/z.bin"]);
+    assert_eq!(db.documents_without_place_or_evidence(10).unwrap(), vec![(doc, ctx)]);
+    let mut e = new(&mut Rng(7), Some(doc), Some(ctx));
+    e.row.record.sha256 = [0xaa; 32];
+    db.add_evidence(&k, &e).unwrap();
+    db.conn.execute("UPDATE evidence SET sha256 = 'aa'", []).unwrap();
+    // content with a proof is no candidate, at any place
+    assert_eq!(db.evidence_candidates(10).unwrap().iter().map(|c| c.path.as_str()).collect::<Vec<_>>(), vec!["/a/y.bin"]);
+    assert!(db.documents_without_place_or_evidence(10).unwrap().is_empty());
+}
+
 proptest! {
     #![proptest_config(crate::props::config())]
 

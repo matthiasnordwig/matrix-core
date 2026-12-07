@@ -8,7 +8,7 @@
 
 use rusqlite::{params, OptionalExtension};
 
-use super::models::{EvidenceCounts, EvidenceInfo, NewEvidence};
+use super::models::{EvidenceCandidate, EvidenceCounts, EvidenceInfo, NewEvidence};
 use super::{CoreError, Database, Result};
 use crate::evidence::fields::{hex, Row};
 use crate::evidence::keys::EvidenceKeys;
@@ -172,5 +172,44 @@ impl Database {
             self.conn.execute("UPDATE evidence SET superseded_by = ?1 WHERE superseded_by = ?2", params![next, id])?;
             Ok(self.conn.execute("DELETE FROM evidence WHERE id = ?1", [id])? == 1)
         })
+    }
+
+    /// Files present with a hash whose content has no proof yet, at most `limit`: places of documents (finished
+    /// reading, not missing) and hashed files without reader. One place per content is enough: the first found.
+    pub fn evidence_candidates(&self, limit: i64) -> Result<Vec<EvidenceCandidate>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT document_id, context_id, root_id, path, sha256, byte_size FROM (
+                 SELECT s.document_id, s.context_id, s.root_id, s.path, s.sha256, s.byte_size, 0 AS k, s.id AS o FROM source_files s
+                 WHERE s.pending = 0 AND s.missing_since IS NULL AND s.sha256 <> ''
+                 UNION ALL
+                 SELECT NULL, h.context_id, h.root_id, h.path, h.sha256, h.byte_size, 1, h.id FROM hashed_files h
+                 WHERE h.missing_since IS NULL AND h.sha256 <> '') c
+             WHERE NOT EXISTS (SELECT 1 FROM evidence e WHERE e.sha256 = c.sha256) ORDER BY k, o LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map([limit], |r| {
+                Ok(EvidenceCandidate {
+                    document_id: r.get(0)?,
+                    context_id: r.get(1)?,
+                    root_id: r.get(2)?,
+                    path: r.get(3)?,
+                    sha256: r.get(4)?,
+                    byte_size: r.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Documents without any place (added by an older program) and without a proof: `(document, collection)`. Their
+    /// copy kept under `originals/` is hashed once in the background (plan 5.7).
+    pub fn documents_without_place_or_evidence(&self, limit: i64) -> Result<Vec<(i64, i64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT d.id, d.context_id FROM documents d
+             WHERE NOT EXISTS (SELECT 1 FROM source_files s WHERE s.document_id = d.id)
+               AND NOT EXISTS (SELECT 1 FROM evidence e WHERE e.document_id = d.id) ORDER BY d.id LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([limit], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 }
