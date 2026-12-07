@@ -14,7 +14,8 @@
 //! `reranker_model_dir` setting) and v51/v52 (table rebuilds that widen a
 //! `kind` CHECK, which SQLite cannot ALTER; `schema_v51.sql`/`schema_v52.sql`
 //! are deliberate no-ops); v75 fills sender, date and folder of existing documents
-//! (`doc_meta.rs`); v90 rebuilds `contexts` so a collection's number is never given again.
+//! (`doc_meta.rs`); v90 rebuilds `contexts` so a collection's number is never given again; v91 links each place
+//! to its root by path (`source_roots.rs::root_for`).
 //! Repository methods live in the sibling files as `impl Database` blocks; all row types live in `models.rs`.
 
 use std::path::Path;
@@ -59,6 +60,9 @@ pub(crate) mod page_images;
 mod sheet_models;
 mod source_models;
 mod source_files;
+mod source_roots;
+pub use source_roots::{rewrite_prefix, root_for};
+mod hashed_files;
 mod places;
 #[cfg(test)]
 mod places_tests;
@@ -81,7 +85,7 @@ pub(crate) mod vector_hold;
 mod migration_hooks;
 use migration_hooks::{
     migrate_v49_to_v50_reranker, migrate_v50_to_v51_embedding_kind, migrate_v51_to_v52_reranker_kind,
-    migrate_v89_to_v90_context_ids, migrate_v8_to_v9_profiles,
+    migrate_v89_to_v90_context_ids, migrate_v8_to_v9_profiles, migrate_v90_to_v91_root_ids,
 };
 
 /// A document scope as a set: membership per passage stays cheap however many documents it holds.
@@ -274,6 +278,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("schema_v88.sql"),
     include_str!("schema_v89.sql"),
     include_str!("schema_v90.sql"),
+    include_str!("schema_v91.sql"),
 ];
 
 /// The embedded database handle. Repository methods are implemented across the
@@ -378,6 +383,9 @@ impl Database {
                 if target == 75 {
                     doc_meta::backfill(&tx)?;
                 }
+                if target == 91 {
+                    migrate_v90_to_v91_root_ids(&tx)?;
+                }
 
                 tx.pragma_update(None, "user_version", target)?;
                 tx.commit()?;
@@ -451,6 +459,8 @@ mod vector_math_tests;
 mod sheet_query_tests;
 #[cfg(test)]
 mod source_files_tests;
+#[cfg(test)]
+mod source_roots_tests;
 #[cfg(test)]
 mod provisional_tests;
 #[cfg(test)]

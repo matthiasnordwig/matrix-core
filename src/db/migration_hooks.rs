@@ -2,7 +2,8 @@
 //! cannot do: v9 (structural profiles -> `structural_patterns` rows), v50
 //! (promote the legacy `reranker_model_dir` setting), v51/v52 (table rebuilds
 //! that widen a `kind` CHECK with foreign-key enforcement off; their `.sql`
-//! files are no-ops) and v90 (`contexts` rebuilt with AUTOINCREMENT, same way).
+//! files are no-ops), v90 (`contexts` rebuilt with AUTOINCREMENT, same way) and v91 (each place linked to its
+//! root by a prefix match on canonical paths, which SQL cannot do component-wise).
 //! Each runs once, in migration order.
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -380,6 +381,20 @@ fn forget_replaced_collections(tx: &rusqlite::Transaction) -> Result<()> {
                 tx.execute(&format!("UPDATE {table} SET scope_json = ?2 WHERE {key} = ?1"), params![k, serde_json::to_string(&list)?])?;
             }
         }
+    }
+    Ok(())
+}
+
+/// schema_v91: every existing place (`source_files`, `hashed_files` is new and empty) gets the root it lies under
+/// (`source_roots.rs::root_for`; component-wise on canonical paths, so not in SQL). One query per collection with roots.
+pub(super) fn migrate_v90_to_v91_root_ids(tx: &rusqlite::Transaction) -> Result<()> {
+    let contexts: Vec<i64> = {
+        let mut stmt = tx.prepare("SELECT DISTINCT context_id FROM source_roots")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for id in contexts {
+        super::source_roots::assign_root_ids_in(tx, id)?;
     }
     Ok(())
 }

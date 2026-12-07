@@ -1,6 +1,6 @@
-//! CRUD for `source_roots` and `source_files` (schema_v71): the files and folders
-//! the stand-alone MCP program read into a collection, and each file's size,
-//! modification time and hash when read. Since schema_v88 a document has one row per
+//! CRUD for `source_files` (schema_v71; the roots are in `source_roots.rs`): each file a collection read,
+//! with its size, modification time and hash when read, and the root it lies under (`root_id`, schema_v91,
+//! set from the path when the row is written). Since schema_v88 a document has one row per
 //! place its content was added from (`places.rs`); it is missing only when all are. The comparison with the disk and the
 //! update itself live in services (`commands/pipeline/resync*.rs`); here only rows.
 //!
@@ -20,7 +20,8 @@
 
 use rusqlite::params;
 
-use super::models::{SourceFile, SourceRoot};
+use super::models::SourceFile;
+use super::source_roots::{root_for, root_paths};
 use super::{Database, Result};
 
 fn row_to_source_file(r: &rusqlite::Row<'_>) -> rusqlite::Result<SourceFile> {
@@ -55,60 +56,18 @@ const FILE_COLS: &str = "document_id, context_id, path, byte_size, mtime_ns, sha
 type DocumentWithoutSource = (i64, String, Option<i64>, i64);
 
 impl Database {
-    /// Remember a file or folder `add_files` read for `context_id`. Again for the
-    /// same path: `recursive` only widens (a recursive add stays recursive).
-    pub fn record_source_root(&self, context_id: i64, path: &str, is_dir: bool, recursive: bool) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO source_roots (context_id, path, is_dir, recursive) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (context_id, path) DO UPDATE SET
-                 recursive = MAX(recursive, excluded.recursive), is_dir = excluded.is_dir",
-            params![context_id, path, is_dir, recursive],
-        )?;
-        Ok(())
-    }
-
-    /// The files and folders of `context_id`, by path.
-    pub fn source_roots(&self, context_id: i64) -> Result<Vec<SourceRoot>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT context_id, path, is_dir, recursive, checked_at FROM source_roots
-             WHERE context_id = ?1 ORDER BY path",
-        )?;
-        let rows = stmt.query_map([context_id], |r| {
-            Ok(SourceRoot {
-                context_id: r.get(0)?,
-                path: r.get(1)?,
-                is_dir: r.get(2)?,
-                recursive: r.get(3)?,
-                checked_at: r.get(4)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-    }
-
-    /// Contexts with at least one recorded file or folder, by id.
-    pub fn contexts_with_source_roots(&self) -> Result<Vec<i64>> {
-        let mut stmt = self.conn.prepare("SELECT DISTINCT context_id FROM source_roots ORDER BY context_id")?;
-        let rows = stmt.query_map([], |r| r.get(0))?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-    }
-
-    /// Note the time of a comparison with the disk on every root of `context_id`.
-    pub fn set_source_roots_checked(&self, context_id: i64, at: i64) -> Result<()> {
-        self.conn.execute("UPDATE source_roots SET checked_at = ?2 WHERE context_id = ?1", params![context_id, at])?;
-        Ok(())
-    }
-
     /// Remember the file `document_id` was read from (`missing_since` is ignored:
     /// a file just read is present). `pending`: see the module comment. A document
     /// without a folder yet gets the file's (`doc_meta.rs`).
     pub fn record_source_file(&self, f: &SourceFile, pending: bool) -> Result<()> {
+        let root_id = root_for(&f.path, &root_paths(&self.conn, f.context_id)?);
         self.conn.execute(
             "INSERT INTO source_files
-                 (document_id, context_id, path, byte_size, mtime_ns, sha256, missing_since, pending)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)
+                 (document_id, context_id, path, byte_size, mtime_ns, sha256, missing_since, pending, root_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8)
              ON CONFLICT (document_id, path) DO UPDATE SET context_id = ?2, byte_size = ?4, mtime_ns = ?5,
-                 sha256 = ?6, missing_since = NULL, pending = ?7",
-            params![f.document_id, f.context_id, f.path, f.byte_size, f.mtime_ns, f.sha256, pending],
+                 sha256 = ?6, missing_since = NULL, pending = ?7, root_id = ?8",
+            params![f.document_id, f.context_id, f.path, f.byte_size, f.mtime_ns, f.sha256, pending, root_id],
         )?;
         self.set_folder_from_source(f.document_id, &f.path)
     }
@@ -149,10 +108,11 @@ impl Database {
     /// A missing file turned up at `to` with the same content (moved or renamed): its
     /// rows follow it. Only rows marked missing move. Returns rows moved.
     pub fn move_missing_source(&self, context_id: i64, from: &str, to: &str, byte_size: i64, mtime_ns: i64) -> Result<usize> {
+        let root_id = root_for(to, &root_paths(&self.conn, context_id)?);
         Ok(self.conn.execute(
-            "UPDATE source_files SET path = ?3, byte_size = ?4, mtime_ns = ?5, missing_since = NULL
+            "UPDATE source_files SET path = ?3, byte_size = ?4, mtime_ns = ?5, missing_since = NULL, root_id = ?6
              WHERE context_id = ?1 AND path = ?2 AND pending = 0 AND missing_since IS NOT NULL",
-            params![context_id, from, to, byte_size, mtime_ns],
+            params![context_id, from, to, byte_size, mtime_ns, root_id],
         )?)
     }
 
