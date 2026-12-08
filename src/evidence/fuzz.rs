@@ -8,16 +8,18 @@
 //! length of the requested message (0–64), the message, then the answer body; `blockkopf` one byte for the mode
 //! (even: 160 hex digits as an explorer sends; odd: raw 80-byte headers, checked as a block with its following
 //! blocks under an easy test bound, then dated); `feldgruppen` one byte for the group (path, device, place, rest),
-//! then the JSON.
+//! then the JSON; `gespeichert` a row as the database keeps it once opened (`stored.rs`): the record's four lines, a
+//! zero byte, the five nonce lines (a damaged or foreign database file reaches this reader).
 
 use super::block::{check_block_with, without_line_end, CheckedBlock, Floor, Header};
 use super::calendar::{read_answer, CalendarAnswer};
 use super::date::proof_day;
 use super::fields::{Group, GroupValue};
 use super::ots::{self, DetachedFile};
+use super::stored::{nonces_text, read_row, record_text};
 
 /// The targets of this module.
-pub const ZIELE: [&str; 4] = ["ots", "kalender", "blockkopf", "feldgruppen"];
+pub const ZIELE: [&str; 5] = ["ots", "kalender", "blockkopf", "feldgruppen", "gespeichert"];
 
 /// Runs one input of target `ziel` (one of [`ZIELE`]).
 pub fn lauf(ziel: &str, data: &[u8]) -> usize {
@@ -26,6 +28,7 @@ pub fn lauf(ziel: &str, data: &[u8]) -> usize {
         "kalender" => kalender(data),
         "blockkopf" => blockkopf(data),
         "feldgruppen" => feldgruppen(data),
+        "gespeichert" => gespeichert(data),
         other => panic!("no proof fuzz target {other}"),
     }
 }
@@ -89,4 +92,18 @@ fn feldgruppen(data: &[u8]) -> usize {
     let Ok(v) = GroupValue::parse(group, json) else { return 0 };
     assert_eq!(v.to_bytes(group).as_deref(), Ok(json), "accepted field group is not written back unchanged");
     json.len()
+}
+
+fn gespeichert(data: &[u8]) -> usize {
+    let Some(cut) = data.iter().position(|&b| b == 0) else { return 0 };
+    let (Ok(record), Ok(nonces)) = (std::str::from_utf8(&data[..cut]), std::str::from_utf8(&data[cut + 1..])) else { return 0 };
+    let Ok(row) = read_row(record, nonces) else { return 0 };
+    assert_eq!(record_text(&row.record).as_deref(), Ok(record), "accepted record is not written back unchanged");
+    assert_eq!(nonces_text(&row.nonces), nonces, "accepted nonces are not written back unchanged");
+    // what was read gives a root and every group's path to it (the record came from the canonical form)
+    row.root().expect("root of an accepted row");
+    for g in Group::ALL {
+        row.group_path(g).expect("path of an accepted row");
+    }
+    data.len()
 }

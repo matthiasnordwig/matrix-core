@@ -13,7 +13,7 @@
 //! - `proof.rs`: a leaf's `.ots` over its rounds; checking a `.ots` against stored headers.
 //! - `keys.rs`: the fixed evidence key with versions (procedure only; the secrets come from the app repo).
 //! - `stored.rs`: a row's record and nonces as stored (canonical field groups, nonces as hex).
-//! - `fuzz.rs`: entries of the fuzz targets `ots`, `kalender`, `blockkopf`, `feldgruppen`.
+//! - `fuzz.rs`: entries of the fuzz targets `ots`, `kalender`, `blockkopf`, `feldgruppen`, `gespeichert`.
 
 pub mod block;
 pub mod calendar;
