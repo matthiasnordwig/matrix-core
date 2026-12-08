@@ -333,6 +333,38 @@ fn candidates_leave_out_skipped_collections_but_take_asked_documents() {
     assert_eq!(docs(&[a, b], &[da, db_]), vec![Some(da), Some(db_)]);
 }
 
+/// Open rows of collections taken off stamping are dropped (their files become candidates again once asked for), but
+/// not a row a case shows, one also linked to a document of another collection, one of a document asked for, nor a
+/// row that already went out.
+#[test]
+fn open_rows_of_collections_off_stamping_are_dropped_unless_still_needed() {
+    let db = Database::open_in_memory().unwrap();
+    let k = keys();
+    let (a, b) = (context(&db, "a"), context(&db, "b"));
+    let docs: Vec<i64> = (0..4).map(|i| document(&db, a, &format!("a{i}.txt"))).collect();
+    let other = document(&db, b, "b.txt");
+    for (i, d) in docs.iter().enumerate() {
+        place(&db, *d, a, &format!("/a/{i}.txt"), i as u8 + 1, false);
+    }
+    place(&db, other, b, "/b/b.txt", 9, false);
+    mark(&db, &k, &mut Rng(11));
+    let row = |d: i64| db.evidence_of_document(d).unwrap()[0].id;
+    // docs[1]: also in collection b (linked); docs[2]: shown by a case; docs[3]: sent already
+    db.conn.execute("INSERT INTO evidence_documents (evidence_id, document_id) VALUES (?1, ?2)", [row(docs[1]), other]).unwrap();
+    let case = db.create_evidence_case(&k, "u1", "c", 0).unwrap();
+    db.add_case_item(&k, case, row(docs[2]), "{}", false).unwrap();
+    db.conn.execute("UPDATE evidence SET state = 'sent' WHERE id = ?1", [row(docs[3])]).unwrap();
+    let kept_row = row(docs[0]);
+    assert_eq!(db.drop_open_evidence_of(&[a], &[docs[0]]).unwrap(), 0, "asked for: kept");
+    assert_eq!(db.drop_open_evidence_of(&[a], &[]).unwrap(), 1);
+    assert!(db.evidence_of_document(docs[0]).unwrap().is_empty() && db.evidence_info(kept_row).unwrap().is_none());
+    for d in &docs[1..] {
+        assert!(!db.evidence_of_document(*d).unwrap().is_empty(), "document {d} keeps its row");
+    }
+    assert_eq!(db.evidence_candidates(10, &[a], &[]).unwrap().len(), 0, "dropped, it waits for being asked");
+    assert_eq!(db.evidence_candidates(10, &[], &[]).unwrap().iter().map(|c| c.document_id).collect::<Vec<_>>(), vec![Some(docs[0])]);
+}
+
 proptest! {
     #![proptest_config(crate::props::config())]
 

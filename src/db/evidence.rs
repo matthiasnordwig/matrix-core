@@ -358,6 +358,33 @@ impl Database {
         Ok(rows)
     }
 
+    /// Open rows of the collections `contexts` (taken off stamping) dropped, so nothing of them goes out with the next
+    /// round; their files become candidates again once asked for or the collection is stamped again. Kept: a row a case
+    /// shows, one also linked to a document of another collection or to one of the documents `keep` (asked for), and
+    /// every row already sent. How many went.
+    pub fn drop_open_evidence_of(&self, contexts: &[i64], keep: &[i64]) -> Result<usize> {
+        let json = |v: &[i64]| serde_json::to_string(v).unwrap_or_else(|_| "[]".into());
+        let ids: Vec<i64> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT e.id FROM evidence e WHERE e.state = 'open'
+                   AND NOT EXISTS (SELECT 1 FROM evidence_case_items i WHERE i.evidence_id = e.id)
+                   AND NOT EXISTS (SELECT 1 FROM evidence_documents l JOIN documents d ON d.id = l.document_id
+                                   WHERE l.evidence_id = e.id AND (d.context_id NOT IN (SELECT value FROM json_each(?1))
+                                                                   OR d.id IN (SELECT value FROM json_each(?2))))
+                   AND (EXISTS (SELECT 1 FROM evidence_documents l WHERE l.evidence_id = e.id)
+                        OR e.context_id IN (SELECT value FROM json_each(?1)))",
+            )?;
+            let rows = stmt.query_map(params![json(contexts), json(keep)], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        for id in &ids {
+            self.conn.execute("DELETE FROM evidence_documents WHERE evidence_id = ?1", [id])?;
+            self.conn.execute("UPDATE evidence SET superseded_by = NULL WHERE superseded_by = ?1", [id])?;
+            self.conn.execute("DELETE FROM evidence WHERE id = ?1", [id])?;
+        }
+        Ok(ids.len())
+    }
+
     /// Documents without any place (added by an older program) and without a proof: `(document, collection)`. Their
     /// copy kept under `originals/` is hashed once in the background (plan 5.7).
     pub fn documents_without_place_or_evidence(&self, limit: i64) -> Result<Vec<(i64, i64)>> {
