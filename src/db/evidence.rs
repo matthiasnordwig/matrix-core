@@ -326,8 +326,9 @@ impl Database {
     /// whose document links no row of that content, and hashed files without reader whose content has no row at all.
     /// A document never takes the row of a copy elsewhere (other path, device or place): a case and its report show
     /// the path, device and place of the document's own row (Fable on AP8); the same file in another collection
-    /// shares its row (`enqueue` links it, [`Self::evidence_same_file`]).
-    pub fn evidence_candidates(&self, limit: i64) -> Result<Vec<EvidenceCandidate>> {
+    /// shares its row (`enqueue` links it, [`Self::evidence_same_file`]). Files of the collections `skip` (their files
+    /// are not stamped by themselves) are left out, except the documents in `take` (asked for one by one).
+    pub fn evidence_candidates(&self, limit: i64, skip: &[i64], take: &[i64]) -> Result<Vec<EvidenceCandidate>> {
         let mut stmt = self.conn.prepare(
             "SELECT document_id, context_id, root_id, path, sha256, byte_size FROM (
                  SELECT s.document_id, s.context_id, s.root_id, s.path, s.sha256, s.byte_size, 0 AS k, s.id AS o FROM source_files s
@@ -338,10 +339,12 @@ impl Database {
              WHERE NOT CASE WHEN c.document_id IS NULL THEN EXISTS (SELECT 1 FROM evidence e WHERE e.sha256 = c.sha256)
                    ELSE EXISTS (SELECT 1 FROM evidence_documents l JOIN evidence e ON e.id = l.evidence_id
                                 WHERE l.document_id = c.document_id AND e.sha256 = c.sha256) END
+               AND (c.context_id NOT IN (SELECT value FROM json_each(?2)) OR c.document_id IN (SELECT value FROM json_each(?3)))
              ORDER BY k, o LIMIT ?1",
         )?;
+        let json = |v: &[i64]| serde_json::to_string(v).unwrap_or_else(|_| "[]".into());
         let rows = stmt
-            .query_map([limit], |r| {
+            .query_map(params![limit, json(skip), json(take)], |r| {
                 Ok(EvidenceCandidate {
                     document_id: r.get(0)?,
                     context_id: r.get(1)?,

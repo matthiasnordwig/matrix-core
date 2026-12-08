@@ -141,7 +141,7 @@ fn a_document_linked_to_a_row_is_no_candidate_and_one_without_is() {
         let f = SourceFile { document_id: d, context_id: ctx, path: base.path.clone(), byte_size: 3, mtime_ns: 1, sha256: sha.clone(), missing_since: None };
         db.record_source_file(&f, false).unwrap();
     }
-    let docs = |db: &Database| db.evidence_candidates(10).unwrap().into_iter().map(|c| c.document_id).collect::<Vec<_>>();
+    let docs = |db: &Database| db.evidence_candidates(10, &[], &[]).unwrap().into_iter().map(|c| c.document_id).collect::<Vec<_>>();
     assert_eq!(docs(&db), vec![Some(a), Some(b)]);
     db.add_evidence(&k, &noted(&mut rng, file(&base, 0, 1), a, c1)).unwrap().unwrap();
     assert_eq!(docs(&db), vec![Some(b)], "the bytes have a row, but b links none: a candidate");

@@ -290,7 +290,7 @@ fn candidates_are_files_with_a_hash_and_no_proof() {
         db.record_hashed_file(&HashedFile { context_id: ctx, root_id: None, path: p.into(), byte_size: 3, mtime_ns: 1, sha256: h.into(), missing_since: None })
             .unwrap();
     }
-    let c = db.evidence_candidates(10).unwrap();
+    let c = db.evidence_candidates(10, &[], &[]).unwrap();
     assert_eq!(c.iter().map(|c| c.path.as_str()).collect::<Vec<_>>(), vec!["/a/x.bin", "/a/y.bin", "/a/z.bin"]);
     assert_eq!(db.documents_without_place_or_evidence(10).unwrap(), vec![(doc, ctx)]);
     let mut e = new(&mut Rng(7), Some(doc), Some(ctx));
@@ -298,20 +298,39 @@ fn candidates_are_files_with_a_hash_and_no_proof() {
     db.add_evidence(&k, &e).unwrap();
     db.conn.execute("UPDATE evidence SET sha256 = 'aa'", []).unwrap();
     // content with a proof is no candidate at a place without reader
-    assert_eq!(db.evidence_candidates(10).unwrap().iter().map(|c| c.path.as_str()).collect::<Vec<_>>(), vec!["/a/y.bin"]);
+    assert_eq!(db.evidence_candidates(10, &[], &[]).unwrap().iter().map(|c| c.path.as_str()).collect::<Vec<_>>(), vec!["/a/y.bin"]);
     assert!(db.documents_without_place_or_evidence(10).unwrap().is_empty());
     // a document whose bytes were stamped elsewhere gets its own row (its case shows its own path); once it has one,
     // it is no candidate any more
     let other = document(&db, context(&db, "c2"), "copy.txt");
     place(&db, other, db.document(other).unwrap().unwrap().context_id, "/b/copy.txt", 0xaa, false);
     db.conn.execute("UPDATE source_files SET sha256 = 'aa' WHERE document_id = ?1", [other]).unwrap();
-    let c = db.evidence_candidates(10).unwrap();
+    let c = db.evidence_candidates(10, &[], &[]).unwrap();
     assert_eq!(c.iter().map(|c| (c.path.as_str(), c.document_id)).collect::<Vec<_>>(), vec![("/b/copy.txt", Some(other)), ("/a/y.bin", None)]);
     let mut e = new(&mut Rng(8), Some(other), Some(db.document(other).unwrap().unwrap().context_id));
     e.row.record.sha256 = [0xaa; 32];
     db.add_evidence(&k, &e).unwrap();
     db.conn.execute("UPDATE evidence SET sha256 = 'aa'", []).unwrap();
-    assert_eq!(db.evidence_candidates(10).unwrap().iter().map(|c| c.path.as_str()).collect::<Vec<_>>(), vec!["/a/y.bin"]);
+    assert_eq!(db.evidence_candidates(10, &[], &[]).unwrap().iter().map(|c| c.path.as_str()).collect::<Vec<_>>(), vec!["/a/y.bin"]);
+}
+
+/// A collection whose files are not stamped by themselves gives no candidates (files without reader neither), except
+/// a document asked for by itself; the other collections are untouched.
+#[test]
+fn candidates_leave_out_skipped_collections_but_take_asked_documents() {
+    let db = Database::open_in_memory().unwrap();
+    let (a, b) = (context(&db, "a"), context(&db, "b"));
+    let (da, da2, db_) = (document(&db, a, "a.txt"), document(&db, a, "a2.txt"), document(&db, b, "b.txt"));
+    place(&db, da, a, "/a/a.txt", 1, false);
+    place(&db, da2, a, "/a/a2.txt", 2, false);
+    place(&db, db_, b, "/b/b.txt", 3, false);
+    db.record_hashed_file(&HashedFile { context_id: a, root_id: None, path: "/a/x.bin".into(), byte_size: 3, mtime_ns: 1, sha256: "ee".into(), missing_since: None })
+        .unwrap();
+    let docs = |skip: &[i64], take: &[i64]| db.evidence_candidates(10, skip, take).unwrap().into_iter().map(|c| c.document_id).collect::<Vec<_>>();
+    assert_eq!(docs(&[], &[]), vec![Some(da), Some(da2), Some(db_), None]);
+    assert_eq!(docs(&[a], &[]), vec![Some(db_)]);
+    assert_eq!(docs(&[a], &[da2]), vec![Some(da2), Some(db_)]);
+    assert_eq!(docs(&[a, b], &[da, db_]), vec![Some(da), Some(db_)]);
 }
 
 proptest! {
@@ -465,7 +484,7 @@ fn place(db: &Database, doc: i64, ctx: i64, path: &str, c: u8, pending: bool) {
 
 /// Marks every candidate as the background does (`enqueue`): one row per content without a proof.
 fn mark(db: &Database, k: &EvidenceKeys, rng: &mut Rng) {
-    for c in db.evidence_candidates(100).unwrap() {
+    for c in db.evidence_candidates(100, &[], &[]).unwrap() {
         let mut e = new(rng, c.document_id, Some(c.context_id));
         e.row.record.sha256 = content(u8::from_str_radix(&c.sha256[..2], 16).unwrap()).0;
         db.add_evidence(k, &e).unwrap();
