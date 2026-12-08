@@ -18,7 +18,7 @@
 //! another program on the same data folder (a second Claude Code window) then
 //! leaves that collection alone until the lease is released or has expired.
 
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 
 use super::models::SourceFile;
 use super::source_roots::{root_for, root_paths};
@@ -79,6 +79,28 @@ impl Database {
         ))?;
         let rows = stmt.query_map([context_id], row_to_source_file)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Paths of `context_id`'s places that lie in one of its folders (`root_id` set): files read in place, which a
+    /// send or an export takes only when asked (plan 5.16 d) — unlike the copies Matrix keeps of uploads.
+    pub fn folder_file_paths(&self, context_id: i64) -> Result<std::collections::HashSet<String>> {
+        let mut stmt = self.conn.prepare("SELECT path FROM source_files WHERE context_id = ?1 AND root_id IS NOT NULL")?;
+        let rows = stmt.query_map([context_id], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// A document of any collection with a present file of this SHA-256 (a restored proof finds its document again,
+    /// plan 5.16 b): `(document, collection)`, the first by id.
+    pub fn document_by_file_sha(&self, sha256: &str) -> Result<Option<(i64, i64)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT document_id, context_id FROM source_files WHERE sha256 = ?1 AND missing_since IS NULL AND pending = 0
+                 ORDER BY document_id LIMIT 1",
+                [sha256],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
     }
 
     /// The file at `path` is there with this size and time (content unchanged, or back

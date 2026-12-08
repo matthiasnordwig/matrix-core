@@ -1,7 +1,7 @@
 //! Tests for `evidence_transfer.rs`: carried rows are only sent or stamped ones of the collection (or all, also of a
 //! deleted collection); a received round is matched by its root, a received row by file and record, so carrying twice
 //! changes nothing; a received row keeps the stamping device, is never open, and its proof and sealed values read back
-//! under the new ids.
+//! under the new ids. Places in a folder are told apart from kept copies; a document is found by its file hash.
 
 use std::collections::BTreeMap;
 
@@ -95,4 +95,26 @@ fn a_known_row_only_gets_a_document_it_lacked() {
     db.receive_evidence(&k, &ReceivedEvidence { row: &row, document_id: Some(doc), context_id: Some(ctx), why: "new", seen_at: 1 }).unwrap();
     let info = db.evidence_info(id).unwrap().unwrap();
     assert_eq!((info.document_id, info.context_id), (Some(doc), Some(ctx)));
+}
+
+#[test]
+fn folder_files_and_documents_by_hash() {
+    let db = Database::open_in_memory().unwrap();
+    let ctx = context(&db);
+    let doc = |name: &str| {
+        db.create_document(&NewDocument { context_id: ctx, name: name.into(), zip_entry: None, byte_size: None, page_count: None, content_hash: None, extracted_text: None })
+            .unwrap()
+            .id
+    };
+    let (in_folder, upload) = (doc("a"), doc("b"));
+    db.record_source_root(ctx, "/f", true, true).unwrap();
+    let place = |d: i64, path: &str, sha: &str| {
+        let f = SourceFile { document_id: d, context_id: ctx, path: path.into(), byte_size: 1, mtime_ns: 1, sha256: sha.into(), missing_since: None };
+        db.record_source_file(&f, false).unwrap();
+    };
+    place(in_folder, "/f/a.pdf", "aa");
+    place(upload, "/data/originals/b.pdf", "bb");
+    assert_eq!(db.folder_file_paths(ctx).unwrap(), ["/f/a.pdf".to_string()].into_iter().collect());
+    assert_eq!(db.document_by_file_sha("bb").unwrap(), Some((upload, ctx)));
+    assert_eq!(db.document_by_file_sha("cc").unwrap(), None);
 }
