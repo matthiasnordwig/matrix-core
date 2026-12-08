@@ -50,7 +50,10 @@ fn the_file_again_gives_the_item_its_document_back_and_the_item_keeps_its_proof(
     let (d1, d2, d3, d4) = (document(&db, ctx, "a.pdf"), document(&db, ctx, "a.pdf"), document(&db, ctx, "copy.pdf"), document(&db, ctx, "b.pdf"));
     let first = new(&mut rng, Some(d1), Some(ctx));
     let mut again = NewEvidence { document_id: Some(d2), ..first.clone() };
+    // the same bytes, path and device with other metadata (read again by a newer reader): not the same record, so a
+    // row of its own (the same record would share row `a`, `evidence_documents_tests.rs`)
     again.row.record.rest.seen_at += 1;
+    again.row.record.rest.taken_at = Some(again.row.record.rest.taken_at.unwrap_or(0) + 1);
     let mut elsewhere = NewEvidence { document_id: Some(d3), ..first.clone() };
     elsewhere.row.record.path = "/other/place.pdf".into();
     let a = db.add_evidence(&k, &first).unwrap().unwrap();
@@ -60,21 +63,22 @@ fn the_file_again_gives_the_item_its_document_back_and_the_item_keeps_its_proof(
     assert_eq!(db.add_case_item(&k, case, b, "{\"name\":\"b\"}", false).unwrap(), Some(0));
     assert_eq!(db.add_case_item(&k, case, a, "{\"name\":\"a\"}", true).unwrap(), Some(1));
     assert_eq!(db.case_item_showing_file(&k, case, again).unwrap(), Some(1), "the same file through another row");
-    assert!(!db.reattach_case_item(&k, case, 1, again).unwrap(), "the item's document is still there");
+    assert!(!db.reattach_case_item(&k, case, 1, again, d2).unwrap(), "the item's document is still there");
     db.delete_document(d1).unwrap();
     assert_eq!(db.evidence_info(a).unwrap().unwrap().document_id, None);
-    assert!(!db.reattach_case_item(&k, case, 0, again).unwrap(), "item 0 is another file");
-    assert!(!db.reattach_case_item(&k, case, 1, elsewhere).unwrap(), "the same bytes at another path");
-    assert!(!db.reattach_case_item(&k, case, 7, again).unwrap(), "no item there");
-    assert!(db.reattach_case_item(&k, case, 1, again).unwrap());
+    assert!(!db.reattach_case_item(&k, case, 0, again, d2).unwrap(), "item 0 is another file");
+    assert!(!db.reattach_case_item(&k, case, 1, elsewhere, d3).unwrap(), "the same bytes at another path");
+    assert!(!db.reattach_case_item(&k, case, 7, again, d2).unwrap(), "no item there");
+    assert!(!db.reattach_case_item(&k, case, 1, again, d4).unwrap(), "d4 does not link that row");
+    assert!(db.reattach_case_item(&k, case, 1, again, d2).unwrap());
     let items = db.case_items(&k, case).unwrap();
     assert_eq!(items.iter().map(|i| (i.position, i.evidence_id, i.shown.as_str(), i.hash_only)).collect::<Vec<_>>(),
         vec![(0, Some(b), "{\"name\":\"b\"}", false), (1, Some(a), "{\"name\":\"a\"}", true)], "its row, its proof, its options");
     assert_eq!(db.evidence_info(a).unwrap().unwrap().document_id, Some(d2), "the file is back");
-    assert!(!db.reattach_case_item(&k, case, 1, again).unwrap(), "once");
+    assert!(!db.reattach_case_item(&k, case, 1, again, d2).unwrap(), "once");
     // an item of another device has no row here
     assert_eq!(db.add_remote_case_item(&k, case, "dev-b", 5, "{}").unwrap(), Some(2));
-    assert!(!db.reattach_case_item(&k, case, 2, again).unwrap());
+    assert!(!db.reattach_case_item(&k, case, 2, again, d2).unwrap());
 }
 
 #[test]

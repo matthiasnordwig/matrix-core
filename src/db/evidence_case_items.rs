@@ -170,29 +170,33 @@ impl Database {
         Ok(None)
     }
 
-    /// The file of the item at `position` is back in Matrix: its own row (the item's proof, with its earlier time) gets
-    /// the document of row `evidence_id`, so the report finds the original again. Only when the item is of this device,
-    /// its row has no document any more, and row `evidence_id` is the same file (device, path, bytes: the item is the
-    /// one [`Self::case_item_showing_file`] names). The item keeps its row, `shown` and options. `false` otherwise.
-    pub fn reattach_case_item(&self, keys: &EvidenceKeys, case_id: i64, position: i64, evidence_id: i64) -> Result<bool> {
+    /// The file of the item at `position` is back in Matrix as `document`: its own row (the item's proof, with its
+    /// earlier time) is linked to it, so the report finds the original again. Only when the item is of this device,
+    /// its row has no document any more, `document` links row `evidence_id`, and that row is the same file (device,
+    /// path, bytes: the item is the one [`Self::case_item_showing_file`] names). The item keeps its row, `shown` and
+    /// options. `false` otherwise.
+    pub fn reattach_case_item(&self, keys: &EvidenceKeys, case_id: i64, position: i64, evidence_id: i64, document: i64) -> Result<bool> {
         self.in_savepoint("reattach_case_item", || {
             let item: Option<Option<i64>> = self
                 .conn
                 .query_row("SELECT evidence_id FROM evidence_case_items WHERE case_id = ?1 AND position = ?2", params![case_id, position], |r| r.get(0))
                 .optional()?;
             let Some(Some(own)) = item else { return Ok(false) };
-            let back: Option<(Option<i64>, Option<i64>)> = self
-                .conn
-                .query_row("SELECT document_id, context_id FROM evidence WHERE id = ?1", [evidence_id], |r| Ok((r.get(0)?, r.get(1)?)))
-                .optional()?;
-            let Some((Some(document), context)) = back else { return Ok(false) };
-            if self.case_item_showing_file(keys, case_id, evidence_id)? != Some(position) {
+            let (linked, own_linked): (bool, bool) = self.conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM evidence_documents WHERE evidence_id = ?1 AND document_id = ?2),
+                        EXISTS (SELECT 1 FROM evidence_documents WHERE evidence_id = ?3)",
+                params![evidence_id, document, own],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            if !linked || own_linked || self.case_item_showing_file(keys, case_id, evidence_id)? != Some(position) {
                 return Ok(false);
             }
-            Ok(self.conn.execute(
-                "UPDATE evidence SET document_id = ?1, context_id = COALESCE(context_id, ?2) WHERE id = ?3 AND document_id IS NULL",
-                params![document, context, own],
-            )? == 1)
+            self.conn.execute("INSERT INTO evidence_documents (evidence_id, document_id) VALUES (?1, ?2)", params![own, document])?;
+            self.conn.execute(
+                "UPDATE evidence SET context_id = COALESCE(context_id, (SELECT context_id FROM documents WHERE id = ?1)) WHERE id = ?2",
+                params![document, own],
+            )?;
+            Ok(true)
         })
     }
 
@@ -253,7 +257,7 @@ impl Database {
                  UNION SELECT e.superseded_by FROM evidence e JOIN later l ON e.id = l.id WHERE e.superseded_by IS NOT NULL),
              earlier(id) AS (SELECT id FROM evidence WHERE superseded_by = ?1
                  UNION SELECT e.id FROM evidence e JOIN earlier p ON e.superseded_by = p.id)
-             SELECT {INFO_COLUMNS} FROM evidence WHERE id IN (SELECT id FROM later UNION SELECT id FROM earlier) AND id <> ?1 ORDER BY id"
+             SELECT {INFO_COLUMNS} FROM evidence e WHERE e.id IN (SELECT id FROM later UNION SELECT id FROM earlier) AND e.id <> ?1 ORDER BY e.id"
         ))?;
         let rows = stmt.query_map([id], info)?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)

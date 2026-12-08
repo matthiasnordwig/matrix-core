@@ -83,7 +83,7 @@ proptest! {
 }
 
 #[test]
-fn a_known_row_only_gets_a_document_it_lacked() {
+fn a_known_row_gets_the_document_it_arrives_for() {
     let (db, k) = (Database::open_in_memory().unwrap(), keys());
     let ctx = context(&db);
     let doc = db

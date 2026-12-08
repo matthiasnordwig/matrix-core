@@ -88,6 +88,22 @@ pub enum FieldError {
 }
 
 impl Record {
+    /// Whether `other` records the same file: bytes, path, installation, place and the rest, only the time it was
+    /// noted (`seen_at`) and the device's stated name and model aside. The same file read into another collection, or
+    /// read again after its document was deleted, is this file and shares its proof (`Database::evidence_same_file`);
+    /// a copy elsewhere (other path or device) is not.
+    pub fn same_file(&self, other: &Record) -> bool {
+        let place = match (self.group_bytes(Group::Place), other.group_bytes(Group::Place)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        };
+        self.sha256 == other.sha256
+            && self.path == other.path
+            && self.device.device_id == other.device.device_id
+            && place
+            && self.rest == Rest { seen_at: self.rest.seen_at, ..other.rest.clone() }
+    }
+
     /// The canonical JSON of group `g` (`None` for [`Group::File`], whose content is the file itself).
     pub fn group_bytes(&self, g: Group) -> Result<Option<Vec<u8>>, FieldError> {
         let sha = hex(&self.sha256);
