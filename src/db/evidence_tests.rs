@@ -2,7 +2,7 @@
 //! table and adds the five; a proof outlives its document and collection (never a cascade from elsewhere); what is
 //! stored reads back exactly (property, also the leaves), sealed values open only in their own row and column and with
 //! their key version; one open version per file; a round marks its rows sent, `complete` stamped; the 48-h second
-//! round picks only rows whose one round still waits; a file read again (`replace_document_by`) keeps its proofs, and only rows of its content now stand for it (property over changes, A → B → A, the same content elsewhere); deleting a proof is refused while a case shows it; case items keep
+//! round picks only rows whose one round still waits; a file read again (`replace_document_by`) keeps its proofs, and only rows of its content now stand for it and it gets a row of its own also when the bytes have one elsewhere (property over changes, A → B → A, the same content elsewhere); deleting a proof is refused while a case shows it; case items keep
 //! their order and open only in place, versions follow the chain both ways; the ledger's
 //! refunded transactions only grow.
 
@@ -290,9 +290,21 @@ fn candidates_are_files_with_a_hash_and_no_proof() {
     e.row.record.sha256 = [0xaa; 32];
     db.add_evidence(&k, &e).unwrap();
     db.conn.execute("UPDATE evidence SET sha256 = 'aa'", []).unwrap();
-    // content with a proof is no candidate, at any place
+    // content with a proof is no candidate at a place without reader
     assert_eq!(db.evidence_candidates(10).unwrap().iter().map(|c| c.path.as_str()).collect::<Vec<_>>(), vec!["/a/y.bin"]);
     assert!(db.documents_without_place_or_evidence(10).unwrap().is_empty());
+    // a document whose bytes were stamped elsewhere gets its own row (its case shows its own path); once it has one,
+    // it is no candidate any more
+    let other = document(&db, context(&db, "c2"), "copy.txt");
+    place(&db, other, db.document(other).unwrap().unwrap().context_id, "/b/copy.txt", 0xaa, false);
+    db.conn.execute("UPDATE source_files SET sha256 = 'aa' WHERE document_id = ?1", [other]).unwrap();
+    let c = db.evidence_candidates(10).unwrap();
+    assert_eq!(c.iter().map(|c| (c.path.as_str(), c.document_id)).collect::<Vec<_>>(), vec![("/b/copy.txt", Some(other)), ("/a/y.bin", None)]);
+    let mut e = new(&mut Rng(8), Some(other), Some(db.document(other).unwrap().unwrap().context_id));
+    e.row.record.sha256 = [0xaa; 32];
+    db.add_evidence(&k, &e).unwrap();
+    db.conn.execute("UPDATE evidence SET sha256 = 'aa'", []).unwrap();
+    assert_eq!(db.evidence_candidates(10).unwrap().iter().map(|c| c.path.as_str()).collect::<Vec<_>>(), vec!["/a/y.bin"]);
 }
 
 proptest! {
@@ -494,6 +506,7 @@ proptest! {
             prop_assert!(now.iter().all(|r| r.sha256 == sha), "only the content now: {:?}", now);
             let own = now.iter().take_while(|r| r.document_id == Some(fresh)).count();
             prop_assert!(now[own..].iter().all(|r| r.document_id != Some(fresh)), "own rows first");
+            prop_assert!(own > 0, "the file has a row of its own, even when its bytes have one elsewhere");
         }
     }
 }

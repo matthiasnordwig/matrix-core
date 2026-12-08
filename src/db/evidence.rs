@@ -234,8 +234,10 @@ impl Database {
         Ok(())
     }
 
-    /// Files present with a hash whose content has no proof yet, at most `limit`: places of documents (finished
-    /// reading, not missing) and hashed files without reader. One place per content is enough: the first found.
+    /// Files present with a hash and no proof yet, at most `limit`: places of documents (finished reading, not missing)
+    /// whose document has no row of that content, and hashed files without reader whose content has no row at all. A
+    /// document gets its own row even when the same bytes were stamped elsewhere: a case and its report show the path,
+    /// device and place of the document's own row, never those of a copy in another collection (Fable on AP8).
     pub fn evidence_candidates(&self, limit: i64) -> Result<Vec<EvidenceCandidate>> {
         let mut stmt = self.conn.prepare(
             "SELECT document_id, context_id, root_id, path, sha256, byte_size FROM (
@@ -244,7 +246,8 @@ impl Database {
                  UNION ALL
                  SELECT NULL, h.context_id, h.root_id, h.path, h.sha256, h.byte_size, 1, h.id FROM hashed_files h
                  WHERE h.missing_since IS NULL AND h.sha256 <> '') c
-             WHERE NOT EXISTS (SELECT 1 FROM evidence e WHERE e.sha256 = c.sha256) ORDER BY k, o LIMIT ?1",
+             WHERE NOT EXISTS (SELECT 1 FROM evidence e WHERE e.sha256 = c.sha256 AND (c.document_id IS NULL OR e.document_id = c.document_id))
+             ORDER BY k, o LIMIT ?1",
         )?;
         let rows = stmt
             .query_map([limit], |r| {
