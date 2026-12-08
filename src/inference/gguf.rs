@@ -182,9 +182,14 @@ impl GgufEngine {
         self.unit
     }
 
-    /// The loaded model, for the quick test (`gguf_device.rs`).
+    /// The loaded model, for the quick test (`gguf_device.rs`) and an attached image projector (`gguf_vlm.rs`).
     pub(super) fn model(&self) -> &LlamaModel {
         &self.model
+    }
+
+    /// The context window this engine was loaded for.
+    pub fn n_ctx(&self) -> u32 {
+        self.n_ctx
     }
 
     /// Tokens of `text` in this model's vocabulary (no BOS, no chat template) — the exact

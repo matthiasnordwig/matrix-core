@@ -1,5 +1,5 @@
-//! Pure text parts of the local vision engine (`gguf_vlm.rs`), kept free of
-//! llama.cpp so they build and test without the `gguf` feature.
+//! Pure parts of the local vision engine (`gguf_vlm.rs`: prompt text, context size, where the
+//! projector runs), kept free of llama.cpp so they build and test without the `gguf` feature.
 //!
 //! llama.cpp's multimodal library (mtmd) finds the picture by a marker string
 //! inside the prompt text (default `<__media__>`) and swaps the image tokens in
@@ -35,4 +35,34 @@ pub fn context_for(prompt_tokens: usize, max_tokens: u32, n_ctx: u32) -> u32 {
 /// `max_tokens` of answer in a context of `n_ctx` tokens.
 pub fn fits_context(prompt_tokens: usize, max_tokens: u32, n_ctx: u32) -> bool {
     (prompt_tokens as u64).saturating_add(max_tokens as u64) <= n_ctx as u64
+}
+
+/// Whether a projector of `bytes` runs on the graphics unit: only with an engine there, never in the
+/// iOS Simulator, and on a dedicated card only when the measured free memory there (`free_dedicated`)
+/// holds it plus `margin` (memory shared with the system has no separate limit). Pure, tested.
+pub fn projector_on_gpu(engine_on_gpu: bool, simulator: bool, shares_ram: bool, free_dedicated: u64, bytes: u64, margin: u64) -> bool {
+    engine_on_gpu && !simulator && (shares_ram || free_dedicated >= bytes.saturating_add(margin))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::projector_on_gpu;
+
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn the_projector_follows_the_engine_and_the_measured_room_on_the_card() {
+        // Mac, iPhone: memory shared with the system, the projector goes with the engine.
+        assert!(projector_on_gpu(true, false, true, 0, GIB, GIB));
+        // iOS Simulator: never on the graphics unit.
+        assert!(!projector_on_gpu(true, true, true, 0, GIB, GIB));
+        // Engine on the CPU: the projector too.
+        assert!(!projector_on_gpu(false, false, false, 20 * GIB, GIB, GIB));
+        // A 24 GB card with the 35B chat model: 7 GiB free holds 0.9 GiB + margin.
+        assert!(projector_on_gpu(true, false, false, 7 * GIB, GIB - GIB / 10, GIB));
+        // A full card: on the CPU, the chat model keeps its layers.
+        assert!(!projector_on_gpu(true, false, false, GIB, GIB - GIB / 10, GIB));
+        // The boundary is inclusive.
+        assert!(projector_on_gpu(true, false, false, 2 * GIB, GIB, GIB));
+    }
 }

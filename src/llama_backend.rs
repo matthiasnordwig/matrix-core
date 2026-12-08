@@ -218,6 +218,17 @@ pub fn dedicated_free_bytes() -> u64 {
     free.saturating_sub(hidden_gpu_use())
 }
 
+/// Memory of the dedicated graphics units in all (bytes), less what [`gpu_margin`] keeps free for the
+/// desktop and other programs: what local models may take there besides main memory (services
+/// `model_residency::budget`). 0 with Apple's GPU, integrated units only, or none.
+pub fn dedicated_total_bytes() -> u64 {
+    if cfg!(feature = "gguf-metal") || backend().is_err() {
+        return 0;
+    }
+    let total: u64 = dedicated_cards().iter().map(|&(_, total)| total).sum();
+    if total == 0 { 0 } else { total.saturating_sub(gpu_margin()) }
+}
+
 /// (free, total) of every dedicated graphics unit as llama.cpp reports it.
 fn dedicated_cards() -> Vec<(u64, u64)> {
     llama_cpp_2::list_llama_ggml_backend_devices()
