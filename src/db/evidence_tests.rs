@@ -160,6 +160,14 @@ fn rounds_move_rows_from_open_to_stamped() {
     db.update_round(&k, &s).unwrap();
     let kept = db.stamp_round(&k, r).unwrap().blocks;
     assert_eq!((kept[0].follow.as_deref(), kept[1].follow.as_deref()), (Some(&[2u8; 880][..]), Some(&[4u8; 880][..])));
+    // the blocks of the rounds sent since a time, with round and sending time; an older round is left out
+    let other = db.record_round(&k, &round(3, vec![], 50)).unwrap();
+    let mut o = db.stamp_round(&k, other).unwrap();
+    o.blocks = vec![RoundBlock { height: 899_990, header: vec![5; 80], follow: None }];
+    db.update_round(&k, &o).unwrap();
+    let since = db.round_blocks_since(100).unwrap();
+    assert_eq!(since, kept.iter().map(|b| (r, 100, b.clone())).collect::<Vec<_>>());
+    assert_eq!(db.round_blocks_since(0).unwrap().len(), 3);
 }
 
 #[test]

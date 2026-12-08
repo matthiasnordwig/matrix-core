@@ -127,6 +127,21 @@ impl Database {
         Ok(rows)
     }
 
+    /// The blocks of the rounds sent at or after `since` (unix s), with the round's id and sending time, by round: what
+    /// earlier rounds learned (how long the calendars took; a block one round checked fully, another round reuses).
+    pub fn round_blocks_since(&self, since: i64) -> Result<Vec<(i64, i64, RoundBlock)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT r.id, r.sent_at, b.height, b.header, b.follow_headers FROM stamp_round_blocks b
+             JOIN stamp_rounds r ON r.id = b.round_id WHERE r.sent_at >= ?1 ORDER BY r.id, b.height",
+        )?;
+        let rows = stmt
+            .query_map([since], |r| {
+                Ok((r.get(0)?, r.get(1)?, RoundBlock { height: r.get(2)?, header: r.get(3)?, follow: r.get(4)? }))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     /// Writes a round's progress back (calendars after an upgrade, blocks, state, also after a failed attempt).
     /// `complete` marks its rows stamped; `failed` opens again the rows that are in no other round still waiting or
     /// done, so no row stays `sent` for ever (they go into the next round).
