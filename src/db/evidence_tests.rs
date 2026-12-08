@@ -364,6 +364,23 @@ fn case_items_keep_order_open_in_place_and_name_the_case() {
 }
 
 #[test]
+fn an_item_of_another_device_is_in_a_case_once_and_keeps_its_order() {
+    let db = Database::open_in_memory().unwrap();
+    let k = keys();
+    let mut rng = Rng(7);
+    let a = db.add_evidence(&k, &new(&mut rng, None, None)).unwrap().unwrap();
+    let case = db.create_evidence_case(&k, "u-3", "Remote", 1).unwrap();
+    assert_eq!(db.add_case_item(&k, case, a, "{\"name\":\"here\"}", false).unwrap(), Some(0));
+    assert_eq!(db.add_remote_case_item(&k, case, "dev-b", 41, "{\"name\":\"there\"}").unwrap(), Some(1));
+    assert_eq!(db.add_remote_case_item(&k, case, "dev-b", 41, "{}").unwrap(), None, "the same proof of that device once");
+    assert_eq!(db.add_remote_case_item(&k, case, "dev-c", 41, "{\"name\":\"other\"}").unwrap(), Some(2), "another device's proof 41 is another one");
+    let items = db.case_items(&k, case).unwrap();
+    assert_eq!(items.iter().map(|i| (i.evidence_id, i.remote_device.as_deref(), i.remote_evidence)).collect::<Vec<_>>(),
+        vec![(Some(a), None, None), (None, Some("dev-b"), Some(41)), (None, Some("dev-c"), Some(41))]);
+    assert_eq!(items[1].shown, "{\"name\":\"there\"}");
+}
+
+#[test]
 fn versions_follow_the_chain_both_ways() {
     let db = Database::open_in_memory().unwrap();
     let k = keys();

@@ -147,6 +147,32 @@ impl Database {
         })
     }
 
+    /// Adds proof `remote_evidence` of the paired device `remote_device` to case `case_id` at the end (plan 5.15: an
+    /// item of another device, fetched for the report); `None` when the case shows it already. The proof stays on that
+    /// device; `shown` is what this device was told about it and checks again when it fetches.
+    pub fn add_remote_case_item(&self, keys: &EvidenceKeys, case_id: i64, remote_device: &str, remote_evidence: i64, shown: &str) -> Result<Option<i64>> {
+        self.in_savepoint("add_remote_case_item", || {
+            let known: bool = self.conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM evidence_case_items WHERE case_id = ?1 AND remote_device = ?2 AND remote_evidence = ?3)",
+                params![case_id, remote_device, remote_evidence],
+                |r| r.get(0),
+            )?;
+            if known {
+                return Ok(None);
+            }
+            let position: i64 = self.conn.query_row(
+                "SELECT COALESCE(MAX(position) + 1, 0) FROM evidence_case_items WHERE case_id = ?1",
+                [case_id],
+                |r| r.get(0),
+            )?;
+            self.conn.execute(
+                "INSERT INTO evidence_case_items (case_id, remote_device, remote_evidence, shown_enc, hash_only, position) VALUES (?1, ?2, ?3, ?4, 0, ?5)",
+                params![case_id, remote_device, remote_evidence, sealed(keys, case_id, position, shown), position],
+            )?;
+            Ok(Some(position))
+        })
+    }
+
     /// New `shown` and `hash_only` of an item; `false` if there is none at `position`.
     pub fn update_case_item(&self, keys: &EvidenceKeys, case_id: i64, position: i64, shown: &str, hash_only: bool) -> Result<bool> {
         Ok(self.conn.execute(
@@ -186,7 +212,7 @@ impl Database {
 }
 
 /// An item's `shown_enc`: the key version, a colon, the sealed value (items carry no `key_gen` column of their own).
-fn sealed(keys: &EvidenceKeys, case_id: i64, position: i64, shown: &str) -> String {
+pub(super) fn sealed(keys: &EvidenceKeys, case_id: i64, position: i64, shown: &str) -> String {
     let (version, enc) = keys.seal("evidence_case_items", "shown_enc", item_aad_id(case_id, position), shown);
     format!("{version}:{enc}")
 }
