@@ -1,7 +1,8 @@
 //! The graphics adapters DirectML can run on (Windows), numbered as DirectML numbers them: the
 //! DXGI adapter index (`IDXGIFactory1::EnumAdapters1`), which `onnx_ep::session_on_adapter` passes
-//! as the device id. A laptop with Intel and NVIDIA graphics lists both; the image encoder measures
-//! each ([`candidates`], `embedding/vision.rs`) instead of guessing from the kind of device.
+//! as the device id. A laptop with Intel and NVIDIA graphics lists both; the image encoder and the
+//! search model's passages measure each ([`candidates`], `embedding/vision_way.rs`,
+//! `embedding/passage_way.rs`) instead of guessing from the kind of device.
 //!
 //! [`adapters`] reads them (Windows with `onnx`; empty elsewhere: no DirectML there). The driver version
 //! (`CheckInterfaceSupport`, the user-mode driver's version) is part of the key under which a
@@ -30,8 +31,8 @@ impl DxgiAdapter {
     }
 }
 
-/// The adapters the image encoder tries on DirectML: none without DirectML (`directml`: a Windows
-/// build) or without an encoder file prepared for it (`prepared`); else every adapter of a real
+/// The adapters a measured ONNX way tries on DirectML: none without DirectML (`directml`: a Windows
+/// build) or without a model file prepared for it (`prepared`; the search model needs none); else every adapter of a real
 /// maker with its driver — no software renderer, no virtual or server display chip
 /// (`driver::vendor`; without its driver a card shows as Microsoft's).
 pub fn candidates(directml: bool, prepared: bool, adapters: &[DxgiAdapter]) -> Vec<DxgiAdapter> {

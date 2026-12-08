@@ -128,7 +128,7 @@ fn a_run_over_its_limit_is_stopped() {
 
     use super::onnx_ep::session_on;
     use super::vision_prep::{positions, PATCH};
-    use super::vision_way::run_within;
+    use super::graphics_way::run_within;
     use crate::compute::Unit;
     let Some(path) = real_encoder() else { return };
     let mut session = session_on(Unit::Cpu).unwrap().commit_from_file(&path).unwrap();
@@ -152,7 +152,7 @@ mod real_vectors {
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::embedding::vision_way::{Events, Start, VisionEvent};
+    use crate::embedding::graphics_way::{Events, Start, WayEvent};
     use crate::compute::Unit;
     use crate::embedding::onnx::OrtEmbedder;
     use crate::embedding::vision::OrtImageEmbedder;
@@ -211,7 +211,7 @@ mod real_vectors {
         }
     }
 
-    fn collect() -> (Events, Arc<Mutex<Vec<VisionEvent>>>) {
+    fn collect() -> (Events, Arc<Mutex<Vec<WayEvent>>>) {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let s = seen.clone();
         (Arc::new(move |e| s.lock().unwrap().push(e)), seen)
@@ -246,7 +246,7 @@ mod real_vectors {
         eprintln!("events: {seen:?}");
         if measured {
             // Clean also when a slow adapter was stopped at its time limit (too slow is a result).
-            assert!(matches!(seen.first(), Some(VisionEvent::Chosen { clean: true, .. })), "the first image measures, cleanly");
+            assert!(matches!(seen.first(), Some(WayEvent::Chosen { clean: true, .. })), "the first image measures, cleanly");
         } else {
             assert!(seen.is_empty() && app.vision_unit() == Unit::Cpu);
         }
@@ -286,9 +286,9 @@ mod real_vectors {
         let cpu = OrtImageEmbedder::with_text_on(text.clone(), &original, Unit::Cpu).unwrap().with_max_soft_tokens(APP_SOFT_TOKENS);
         let plan = Plan { cpu_path: original.clone(), graphics_path: Some(original.clone()), adapters: vec![], hint: None };
         let (events, seen) = collect();
-        let e = OrtImageEmbedder::with_plan(text, plan, Start::Graphics { adapter: 99 }, Some(events)).unwrap().with_max_soft_tokens(APP_SOFT_TOKENS);
+        let e = OrtImageEmbedder::with_plan(text, plan, Start::Graphics { adapter: 99, from_tokens: 0 }, Some(events)).unwrap().with_max_soft_tokens(APP_SOFT_TOKENS);
         assert_eq!(e.vision_unit(), Unit::Cpu);
-        assert!(matches!(&seen.lock().unwrap()[..], [VisionEvent::GraphicsFailed { adapter: Some(99), failures: 1, cpu_from_now: false, .. }]));
+        assert!(matches!(&seen.lock().unwrap()[..], [WayEvent::GraphicsFailed { adapter: Some(99), failures: 1, cpu_from_now: false, .. }]));
         assert_same(&vectors(&cpu, &pages[..1]), &vectors(&e, &pages[..1]), 0.99999, "after the failed load");
     }
 }

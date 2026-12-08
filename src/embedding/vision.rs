@@ -28,7 +28,8 @@ use ort::value::Tensor;
 
 use super::onnx::OrtEmbedder;
 use super::vision_directml::Plan;
-use super::vision_way::{Events, Start, Ways};
+use super::graphics_way::{Events, Start};
+use super::vision_way::Ways;
 use super::vision_prep::{image_prompt, max_patches, pad_to, patchify, positions, target_size, MAX_SOFT_TOKENS, PATCH, POOL};
 use crate::compute::Unit;
 use crate::db::models::EmbeddingModel;

@@ -10,76 +10,29 @@
 //!   slow unit costs at most a few CPU-image times. The measurement runs where images are
 //!   embedded — only the page-image job (services `page_image_embedding.rs`, a blocking task) —
 //!   and holds only this encoder's own lock; no question waits on it. A run stopped at its limit
-//!   is a result (too slow), not a failure. `clean` in [`VisionEvent::Chosen`]: no adapter failed
+//!   is a result (too slow), not a failure. `clean` in [`WayEvent::Chosen`]: no adapter failed
 //!   to load or run; only a clean choice is kept by the caller (services `compute_choice.rs`), an
-//!   unclean one is measured again at the next load.
+//!   unclean one is measured again at the next load. [`Start`], [`WayEvent`] and [`run_within`] are
+//!   shared with the search model's passages (`graphics_way.rs`).
 //! - **A failure holds only until the next load:** a graphics run that fails gives that image to
 //!   the CPU; `compute::FAILURES_TO_KEEP_CPU` in a row (a success in between starts the count
 //!   again) leave this load on the CPU. A graphics session that does not load leaves this load on
 //!   the CPU. Nothing of it is kept; every choice and failure goes to the caller as a
-//!   [`VisionEvent`] (log).
+//!   [`WayEvent`] (log).
 
-use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use ndarray::Array2;
 use ort::session::{RunOptions, Session};
 
+use super::graphics_way::{run_within, Events, Start, WayEvent};
 use super::onnx_ep::{session_on, session_on_adapter};
 use super::vision_directml::Plan;
 use crate::compute::{after_failure, graphics_limits, pick_graphics, GraphicsTry, Unit};
 use crate::Result;
 
-/// How a load starts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Start {
-    Cpu,
-    /// Measure the plan's adapters on the first image.
-    Measure,
-    /// The kept adapter.
-    Graphics { adapter: u32 },
-}
-
-/// What the caller logs and keeps. `adapter`: the DXGI index (`None`: the platform's default
-/// graphics unit, only for the measuring tools' `with_text_on`).
-#[derive(Debug, Clone, PartialEq)]
-pub enum VisionEvent {
-    /// The measurement's choice (`None` = the CPU) and why; `clean`: no try failed to load or run
-    /// (only then is it worth keeping; a try stopped at its time limit was simply too slow).
-    Chosen { adapter: Option<u32>, reason: String, clean: bool },
-    /// A graphics load or run failed; the image went to the CPU.
-    GraphicsFailed { adapter: Option<u32>, error: String, failures: u32, cpu_from_now: bool },
-    /// A graphics run worked after failures; the count starts again.
-    GraphicsRecovered { adapter: Option<u32> },
-}
-
-pub type Events = Arc<dyn Fn(VisionEvent) + Send + Sync>;
-
 /// One way's run of the encoder on the current image (with run options when it has a time limit).
 pub(crate) type Encode<'a> = &'a dyn Fn(&mut Session, Option<&RunOptions>) -> Result<Array2<f32>>;
-
-/// `run` with run options that a watcher stops after `limit`; `Ok(None)` = stopped.
-pub(crate) fn run_within<T>(limit: Duration, run: impl FnOnce(&RunOptions) -> Result<T>) -> Result<Option<T>> {
-    let options = Arc::new(RunOptions::new()?);
-    let (done, wait) = mpsc::channel::<()>();
-    let watcher = {
-        let options = options.clone();
-        std::thread::spawn(move || {
-            if wait.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Timeout) {
-                let _ = options.terminate();
-            }
-        })
-    };
-    let started = Instant::now();
-    let result = run(&options);
-    drop(done);
-    let _ = watcher.join();
-    match result {
-        Ok(v) => Ok(Some(v)),
-        Err(_) if started.elapsed() >= limit => Ok(None),
-        Err(e) => Err(e),
-    }
-}
 
 pub(crate) struct Ways {
     plan: Plan,
@@ -111,7 +64,7 @@ impl Ways {
         match start {
             Start::Cpu => ways.cpu = Some(session_on(Unit::Cpu)?.commit_from_file(&ways.plan.cpu_path)?),
             Start::Measure => ways.measure = ways.plan.graphics_path.is_some() && !ways.plan.adapters.is_empty(),
-            Start::Graphics { adapter } => {
+            Start::Graphics { adapter, .. } => {
                 match ways.load_graphics(adapter) {
                     Ok(s) => ways.graphics = Some((Some(adapter), s)),
                     Err(e) => ways.failed(Some(adapter), format!("load: {e}")),
@@ -137,7 +90,7 @@ impl Ways {
         if self.graphics.is_some() { Unit::Gpu } else { Unit::Cpu }
     }
 
-    fn emit(&self, e: VisionEvent) {
+    fn emit(&self, e: WayEvent) {
         if let Some(events) = &self.events {
             events(e);
         }
@@ -154,7 +107,7 @@ impl Ways {
         if cpu_from_now {
             self.graphics = None;
         }
-        self.emit(VisionEvent::GraphicsFailed { adapter, error, failures, cpu_from_now });
+        self.emit(WayEvent::GraphicsFailed { adapter, error, failures, cpu_from_now });
     }
 
     fn cpu(&mut self) -> Result<&mut Session> {
@@ -176,7 +129,7 @@ impl Ways {
                 Ok(f) => {
                     if self.failures > 0 {
                         self.failures = 0;
-                        self.emit(VisionEvent::GraphicsRecovered { adapter });
+                        self.emit(WayEvent::GraphicsRecovered { adapter });
                     }
                     return Ok(f);
                 }
@@ -249,7 +202,7 @@ impl Ways {
             self.graphics = Some((Some(session.0), session.1));
             self.cpu = None;
         }
-        self.emit(VisionEvent::Chosen { adapter: self.graphics.as_ref().and_then(|g| g.0), reason, clean });
+        self.emit(WayEvent::Chosen { adapter: self.graphics.as_ref().and_then(|g| g.0), from_tokens: 0, reason, clean });
         Ok(reference)
     }
 }

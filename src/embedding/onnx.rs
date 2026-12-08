@@ -31,8 +31,9 @@
 //! only on apple, see `core/Cargo.toml`). CoreML is slower than CPU for the
 //! jina-de embedder (graph partitioning) and cannot run EmbeddingGemma 2 at all
 //! (it refuses the empty `*_features` inputs), hence the CPU default. `load_on`
-//! picks the unit (`onnx_ep.rs`); only the measurement (`examples/onnx_unit_bench.rs`)
-//! asks for the graphics unit, see `handbuch/core.md` "Rechenweg". `load_padded` fixes the input
+//! picks the unit (`onnx_ep.rs`); `load_on_adapter` puts the passages on a DirectML adapter
+//! where that was measured faster (`passage_way.rs`), see `handbuch/core.md` "Rechenweg";
+//! `examples/onnx_unit_bench.rs` measures by hand. `load_padded` fixes the input
 //! shape (padded to one length, attention mask 0 on the padding) for DirectML.
 
 use std::sync::Mutex;
@@ -124,14 +125,20 @@ impl OrtEmbedder {
 
     /// Like [`Self::load`], on `unit` (`onnx_ep::session_on`); `Unit::Cpu` keeps the model's own Apple EP.
     pub fn load_on(model: &EmbeddingModel, unit: crate::compute::Unit) -> Result<Self> {
-        Self::load_with(model, unit, None)
+        Self::load_with(model, unit, None, None)
+    }
+
+    /// Like [`Self::load`], on one DirectML adapter (`onnx_ep::session_on_adapter`: an error where
+    /// it cannot start, and anywhere but Windows); the passages' graphics way (`passage_way.rs`).
+    pub fn load_on_adapter(model: &EmbeddingModel, adapter: u32) -> Result<Self> {
+        Self::load_with(model, crate::compute::Unit::Gpu, Some(adapter), None)
     }
 
     /// Like [`Self::load_on`] with every input padded to `len` tokens and the input shape fixed:
     /// DirectML fuses the graph only for one shape (`handbuch/core.md` "Rechenweg"). An input longer
     /// than `len` tokens is refused (`embed` errors); [`Self::token_count`] tells beforehand.
     pub fn load_padded(model: &EmbeddingModel, unit: crate::compute::Unit, len: usize) -> Result<Self> {
-        Self::load_with(model, unit, Some(len))
+        Self::load_with(model, unit, None, Some(len))
     }
 
     /// Tokens `text` becomes (after the length cap), as the model sees it.
@@ -140,7 +147,12 @@ impl OrtEmbedder {
         Ok(encoding.get_ids().len())
     }
 
-    fn load_with(model: &EmbeddingModel, unit: crate::compute::Unit, pad_to: Option<usize>) -> Result<Self> {
+    /// Longest input in tokens (`input_token_limit` of this device); longer texts are cut.
+    pub(crate) fn token_limit(&self) -> usize {
+        self.tokenizer.get_truncation().map_or(usize::MAX, |t| t.max_length)
+    }
+
+    fn load_with(model: &EmbeddingModel, unit: crate::compute::Unit, adapter: Option<u32>, pad_to: Option<usize>) -> Result<Self> {
         let model_path = model
             .model_path
             .as_ref()
@@ -150,7 +162,10 @@ impl OrtEmbedder {
             .as_ref()
             .ok_or_else(|| CoreError::Embedding("tokenizer_path missing".into()))?;
 
-        let mut builder = super::onnx_ep::session_on(unit)?;
+        let mut builder = match adapter {
+            Some(a) => super::onnx_ep::session_on_adapter(a)?,
+            None => super::onnx_ep::session_on(unit)?,
+        };
         // Apple only: which EP a model uses is now a real per-model choice
         // (MODEL_INFRA_PLAN.md AP3), defaulting to CPU — including on iOS: the
         // bundled iOS model is *seeded* with `Ane` (see
@@ -173,7 +188,7 @@ impl OrtEmbedder {
                 Some(ExecutionProvider::Coreml) => Some(CoreMLComputeUnits::All),
                 _ => None,
             };
-            if let (Some(units), crate::compute::Unit::Cpu) = (compute_units, unit) {
+            if let (Some(units), crate::compute::Unit::Cpu, None) = (compute_units, unit, adapter) {
                 builder = builder.with_execution_providers([CoreMLExecutionProvider::default()
                     .with_compute_units(units)
                     .build()])?;
@@ -223,17 +238,25 @@ impl OrtEmbedder {
     /// encoder) into the `image_features` input instead of an empty tensor.
     /// `text` then carries the image placeholder tokens (`vision.rs`).
     pub(crate) fn embed_with_features(&self, text: &str, image_features: Option<Array2<f32>>) -> Result<Vec<f32>> {
-        let mut image_features = image_features;
+        let (ids, mask) = self.tokens(text)?;
+        self.embed_tokens(ids, mask, image_features, None)
+    }
+
+    /// Token ids and attention mask of `text` (after the length cap), as [`Self::embed_tokens`] takes them.
+    pub(crate) fn tokens(&self, text: &str) -> Result<(Vec<i64>, Vec<i64>)> {
         let encoding = self
             .tokenizer
             .encode(text, true)
             .map_err(|e| CoreError::Embedding(format!("tokenize: {e}")))?;
-        let mut ids: Vec<i64> = encoding.get_ids().iter().map(|&x| x as i64).collect();
-        let mut mask: Vec<i64> = encoding
-            .get_attention_mask()
-            .iter()
-            .map(|&x| x as i64)
-            .collect();
+        let ids = encoding.get_ids().iter().map(|&x| x as i64).collect();
+        let mask = encoding.get_attention_mask().iter().map(|&x| x as i64).collect();
+        Ok((ids, mask))
+    }
+
+    /// The vector of tokenized input (`ids`, `mask`), `image_features` as in
+    /// [`Self::embed_with_features`]; `options`: run options a watcher may stop (`graphics_way::run_within`).
+    pub(crate) fn embed_tokens(&self, mut ids: Vec<i64>, mut mask: Vec<i64>, image_features: Option<Array2<f32>>, options: Option<&ort::session::RunOptions>) -> Result<Vec<f32>> {
+        let mut image_features = image_features;
         if let Some(len) = self.pad_to {
             if ids.len() > len {
                 return Err(CoreError::Embedding(format!("{} tokens, the fixed input holds {len}", ids.len())));
@@ -281,7 +304,10 @@ impl OrtEmbedder {
         if image_features.is_some() {
             return Err(CoreError::Embedding("model has no image_features input".into()));
         }
-        let outputs = session.run(inputs)?;
+        let outputs = match options {
+            Some(o) => session.run_with_options(inputs, o)?,
+            None => session.run(inputs)?,
+        };
 
         let mut pooled = if self.has_sentence_embedding {
             let (_shape, data) = outputs["sentence_embedding"].try_extract_tensor::<f32>()?;

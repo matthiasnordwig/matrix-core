@@ -267,3 +267,94 @@ fn image_encoder_tries_only_real_adapters() {
     assert_eq!(idx(candidates(false, true, &all)), Vec::<u32>::new(), "no DirectML (Mac, iPhone, Linux)");
     assert_eq!(idx(candidates(true, true, &all[2..])), Vec::<u32>::new(), "software and virtual adapters only");
 }
+
+/// The lengths the search model's passages are measured at: from the device's longest input
+/// halved down, never below the shortest, at least one.
+#[test]
+fn passage_ladder_halves_from_the_longest_input() {
+    assert_eq!(ladder(8192), [8192, 4096, 2048, 1024, 512, 256, 128, 64]);
+    assert_eq!(ladder(2048), [2048, 1024, 512, 256, 128, 64]);
+    assert_eq!(ladder(3000), [3000, 1500, 750, 375, 187, 93]);
+    assert_eq!(ladder(100), [100]);
+    assert_eq!(ladder(LADDER_FROM), [LADDER_FROM]);
+    assert_eq!(ladder(0), [1]);
+}
+
+/// The search model's passage choice from made-up rates in several constellations: a fixed
+/// cost per graphics call plus work that grows with the length, against a CPU whose time grows
+/// faster than the length (attention) — never from the kind of device.
+#[test]
+fn passages_go_to_the_graphics_unit_only_from_the_length_where_it_wins() {
+    let lengths = ladder(8192);
+    let cpu = |t: usize| 0.05 * t as f64 + 0.00004 * (t * t) as f64;
+    // Made-up graphics unit: `fixed` ms per call plus `per` ms per token, cosine `cos`.
+    let card = |adapter: u32, fixed: f64, per: f64, cos: f32| -> Vec<LengthTry> {
+        lengths
+            .iter()
+            .map(|&t| LengthTry { tokens: t, cpu_ms: cpu(t), graphics: GraphicsTry { adapter, ms: Some(fixed + per * t as f64), cosine: Some(cos) } })
+            .collect()
+    };
+    let with = |mut v: Vec<LengthTry>, tokens: usize, f: &dyn Fn(&mut GraphicsTry)| {
+        v.iter_mut().filter(|t| t.tokens == tokens).for_each(|t| f(&mut t.graphics));
+        v
+    };
+    let both = |a: Vec<LengthTry>, b: Vec<LengthTry>| a.into_iter().chain(b).collect::<Vec<_>>();
+    let cases: Vec<(&str, Vec<LengthTry>, Option<(u32, usize)>)> = vec![
+        ("no graphics unit", vec![], None),
+        ("card slower at every length", card(0, 5_000.0, 1.0, 1.0), None),
+        // 200 ms per call: at 2048 tokens only 1.2x (CPU 270 ms, card 220 ms), from 4096 on clearly.
+        ("card faster from a length on", card(0, 200.0, 0.01, 1.0), Some((0, 4096))),
+        ("card faster everywhere", card(0, 1.0, 0.001, 1.0), Some((0, 64))),
+        ("card faster, other vectors at one length", with(card(0, 1.0, 0.001, 1.0), 256, &|g| g.cosine = Some(0.99)), None),
+        ("card failed at the longest length", with(card(0, 200.0, 0.01, 1.0), 8192, &|g| g.ms = None), None),
+        ("stopped at its time limit at the longest length", with(card(0, 200.0, 0.01, 1.0), 8192, &|g| g.cosine = None), None),
+        ("a gap: only the lengths above it count", with(card(0, 1.0, 0.001, 1.0), 1024, &|g| g.ms = Some(1e9)), Some((0, 2048))),
+        ("integrated unit and card: the one that saves more", both(card(0, 1_000.0, 0.1, 1.0), card(1, 200.0, 0.01, 1.0)), Some((1, 4096))),
+        ("the card gives other vectors: the integrated unit", both(card(0, 1_000.0, 0.1, 1.0), card(1, 200.0, 0.01, 0.9)), Some((0, 8192))),
+    ];
+    for (what, tries, want) in cases {
+        let (got, reason) = pick_by_length(&tries);
+        assert_eq!(got, want, "{what}: {reason}");
+        assert!(!reason.is_empty(), "{what}");
+    }
+}
+
+proptest::proptest! {
+    /// Rules of the passage choice for any measurement: the ladder halves from the longest input and
+    /// never goes below its floor; a chosen adapter took passages only where it won at that length and
+    /// every longer one, and never gave other vectors; with no choice, no adapter won down from the top
+    /// without other vectors.
+    #[test]
+    fn passage_choice_only_takes_lengths_won_from_the_top(
+        cap in 1usize..20_000,
+        runs in proptest::collection::vec((0u32..3, 0usize..8, proptest::option::of(1.0f64..5_000.0), proptest::option::of(0.98f32..1.0), 1.0f64..5_000.0), 0..24),
+    ) {
+        let lengths = ladder(cap);
+        proptest::prop_assert_eq!(lengths[0], cap.max(1));
+        proptest::prop_assert!(lengths.windows(2).all(|w| w[1] == w[0] / 2 && w[1] >= LADDER_FROM));
+        let mut tries: Vec<LengthTry> = Vec::new();
+        for (adapter, i, ms, cosine, cpu_ms) in runs {
+            let tokens = lengths[i % lengths.len()];
+            if tries.iter().any(|t| t.graphics.adapter == adapter && t.tokens == tokens) {
+                continue;
+            }
+            tries.push(LengthTry { tokens, cpu_ms, graphics: GraphicsTry { adapter, ms, cosine } });
+        }
+        let of = |a: u32| tries.iter().filter(move |t| t.graphics.adapter == a);
+        let deviates = |a: u32| of(a).any(|t| t.graphics.cosine.is_some_and(|c| c < MIN_COSINE));
+        let (choice, _) = pick_by_length(&tries);
+        match choice {
+            Some((a, from)) => {
+                proptest::prop_assert!(!deviates(a));
+                proptest::prop_assert!(of(a).any(|t| t.tokens == from));
+                proptest::prop_assert!(of(a).filter(|t| t.tokens >= from).all(|t| wins(t.cpu_ms, &t.graphics).0));
+            }
+            None => {
+                for a in 0..3 {
+                    let top = of(a).max_by_key(|t| t.tokens);
+                    proptest::prop_assert!(deviates(a) || top.is_none_or(|t| !wins(t.cpu_ms, &t.graphics).0));
+                }
+            }
+        }
+    }
+}

@@ -6,10 +6,11 @@
 //! 1. **Rule, free:** [`gguf_verdict`] from the devices llama.cpp reports. No graphics unit, or a
 //!    model that does not fit: CPU. Apple's Metal and a dedicated card the whole model plus its
 //!    context fits on: graphics unit. Everything else (an integrated graphics unit, part of the
-//!    layers only): a quick test. The ONNX models (search model, ONNX reranker, PaddleOCR) stay on
-//!    the CPU, measured against the graphics unit with `embedding/onnx_ep.rs` (`handbuch/core.md`
-//!    "Rechenweg"). The image encoder measures its ways on its first image ([`pick_graphics`] over
-//!    the DirectML adapters of [`dxgi`], `embedding/vision.rs`).
+//!    layers only): a quick test. The ONNX reranker and PaddleOCR stay on the CPU, measured against
+//!    the graphics unit with `embedding/onnx_ep.rs` (`handbuch/core.md` "Rechenweg"). The image
+//!    encoder measures its ways on its first image ([`pick_graphics`] over the DirectML adapters of
+//!    [`dxgi`], `embedding/vision_way.rs`); the search model its passages at several lengths
+//!    ([`ladder`], [`pick_by_length`], `embedding/passage_way.rs`) — questions stay on the CPU.
 //! 2. **Quick test, once:** the engine measures both ways ([`Timing`]) and [`judge`] decides. The
 //!    result is kept under [`probe_key`] (device, driver, model file, build), so it runs again only
 //!    when one of them changes.
@@ -197,11 +198,12 @@ pub fn judge(p: &Probe) -> (Unit, String) {
     (unit, format!("graphics {:.0} ms, CPU {:.0} ms ({speedup:.2}x)", gpu.ms, cpu.ms))
 }
 
-/// Smallest cosine between a graphics unit's and the CPU's image-encoder output for which the
-/// graphics unit counts as computing the same (stored image vectors stay valid).
+/// Smallest cosine between a graphics unit's and the CPU's output (image encoder, search model) for
+/// which the graphics unit counts as computing the same (stored vectors stay valid).
 pub const MIN_COSINE: f32 = 0.9999;
 
-/// One graphics adapter's run of the image encoder on the first image: `ms` `None` = it failed
+/// One graphics adapter's run of a measured ONNX model (image encoder, search model) beside the
+/// CPU's run of the same input: `ms` `None` = it failed
 /// (load or run); `cosine` against the CPU's output, `None` = not compared (the timed run was
 /// stopped at its limit, `ms` = that limit).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -212,27 +214,33 @@ pub struct GraphicsTry {
 }
 
 /// Time limits of one graphics adapter's runs while measuring, from the CPU's time `cpu_ms` for the
-/// same image: the first run (DirectML fuses its graph there) [`CLEARLY_SLOWER`] times the CPU's;
+/// same input: the first run (DirectML fuses its graph there) [`CLEARLY_SLOWER`] times the CPU's;
 /// the timed run stops where it could no longer win ([`MIN_SPEEDUP`]).
 pub fn graphics_limits(cpu_ms: f64) -> (f64, f64) {
     (CLEARLY_SLOWER * cpu_ms, cpu_ms / MIN_SPEEDUP)
 }
 
+/// Whether one graphics try beats the CPU (`cpu_ms`) as [`judge`] asks it — at least
+/// [`MIN_SPEEDUP`], same results (cosine ≥ [`MIN_COSINE`]); a try stopped at its time limit (not
+/// compared) never wins — and the reason (for the log).
+pub fn wins(cpu_ms: f64, t: &GraphicsTry) -> (bool, String) {
+    let agree = t.cosine.is_none_or(|c| c >= MIN_COSINE);
+    let probe = Probe { gpu: t.ms.map(|ms| Timing { ms }), cpu: Some(Timing { ms: cpu_ms }), agree };
+    let (unit, why) = judge(&probe);
+    let compared = t.cosine.map_or("stopped at its time limit".to_string(), |c| format!("cosine {c:.6}"));
+    (unit == Unit::Gpu && t.cosine.is_some(), format!("{why}, {compared}"))
+}
+
 /// The adapter to keep for the image encoder after measuring it against the CPU (`cpu_ms`):
-/// each try is judged like the chat model's quick test ([`judge`]: at least [`MIN_SPEEDUP`],
-/// same results = cosine ≥ [`MIN_COSINE`]); of those that pass, the fastest; none = the CPU. A try
-/// stopped at its time limit (not compared) never wins.
+/// each try is judged by [`wins`]; of those that pass, the fastest; none = the CPU.
 /// The reason names every try (for the log).
 pub fn pick_graphics(cpu_ms: f64, tries: &[GraphicsTry]) -> (Option<u32>, String) {
     let mut best: Option<GraphicsTry> = None;
     let mut parts = Vec::new();
     for t in tries {
-        let agree = t.cosine.is_none_or(|c| c >= MIN_COSINE);
-        let probe = Probe { gpu: t.ms.map(|ms| Timing { ms }), cpu: Some(Timing { ms: cpu_ms }), agree };
-        let (unit, why) = judge(&probe);
-        let compared = t.cosine.map_or("stopped at its time limit".to_string(), |c| format!("cosine {c:.6}"));
-        parts.push(format!("adapter {}: {why}, {compared}", t.adapter));
-        if unit == Unit::Gpu && t.cosine.is_some() && best.is_none_or(|b| t.ms < b.ms) {
+        let (won, why) = wins(cpu_ms, t);
+        parts.push(format!("adapter {}: {why}", t.adapter));
+        if won && best.is_none_or(|b| t.ms < b.ms) {
             best = Some(*t);
         }
     }
@@ -240,7 +248,78 @@ pub fn pick_graphics(cpu_ms: f64, tries: &[GraphicsTry]) -> (Option<u32>, String
     (best.map(|b| b.adapter), reason)
 }
 
-/// Graphics failures in a row after which a model stays on the CPU (chat model, image encoder).
+/// Shortest input, in tokens, the search model's passages are measured at ([`ladder`]).
+pub const LADDER_FROM: usize = 64;
+
+/// The input lengths the search model's passages are measured at, longest first: the longest input
+/// the model takes on this device (`cap`, `embedding/onnx.rs` `input_token_limit`), halved down to
+/// [`LADDER_FROM`]. Halving is enough: near the length where both ways are equally fast neither
+/// gains much, so a coarser step costs little, and the long inputs, where the time goes, are all in.
+pub fn ladder(cap: usize) -> Vec<usize> {
+    let mut out = vec![cap.max(1)];
+    while let Some(&last) = out.last() {
+        if last / 2 < LADDER_FROM {
+            break;
+        }
+        out.push(last / 2);
+    }
+    out
+}
+
+/// One graphics adapter's timed run of the search model at one input length, beside the CPU's time
+/// for the same input.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LengthTry {
+    pub tokens: usize,
+    pub cpu_ms: f64,
+    pub graphics: GraphicsTry,
+}
+
+/// The adapter for the search model's passages and the input length (tokens) from which it takes
+/// them, after measuring at several lengths ([`ladder`]); `None` = every passage on the CPU.
+/// Per adapter, from the longest length down, the lengths it [`wins`] at without a gap: the
+/// shortest of them is where it starts (shorter inputs stay on the CPU; the graphics unit's fixed
+/// cost per call weighs more there). An adapter with other vectors at any length is out. Of the
+/// rest, the one that saves the most time over the measured lengths it would take; equal → the
+/// lower start. The reason names every try (for the log).
+pub fn pick_by_length(tries: &[LengthTry]) -> (Option<(u32, usize)>, String) {
+    let mut adapters: Vec<u32> = Vec::new();
+    for t in tries {
+        if !adapters.contains(&t.graphics.adapter) {
+            adapters.push(t.graphics.adapter);
+        }
+    }
+    let mut best: Option<(u32, usize, f64)> = None;
+    let mut parts = Vec::new();
+    for a in adapters {
+        let mut runs: Vec<&LengthTry> = tries.iter().filter(|t| t.graphics.adapter == a).collect();
+        runs.sort_by(|x, y| y.tokens.cmp(&x.tokens));
+        let lengths: Vec<String> = runs.iter().map(|r| format!("{} tokens: {}", r.tokens, wins(r.cpu_ms, &r.graphics).1)).collect();
+        let deviates = runs.iter().find(|r| r.graphics.cosine.is_some_and(|c| c < MIN_COSINE));
+        let verdict = if let Some(r) = deviates {
+            format!("other vectors at {} tokens", r.tokens)
+        } else {
+            let taken: Vec<&&LengthTry> = runs.iter().take_while(|r| wins(r.cpu_ms, &r.graphics).0).collect();
+            match taken.last() {
+                None => "not faster at the longest length".to_string(),
+                Some(from) => {
+                    let saved: f64 = taken.iter().map(|r| r.cpu_ms - r.graphics.ms.unwrap_or(r.cpu_ms)).sum();
+                    let better = best.is_none_or(|(_, f, s)| saved > s || (saved == s && from.tokens < f));
+                    if better {
+                        best = Some((a, from.tokens, saved));
+                    }
+                    format!("from {} tokens, {saved:.0} ms saved over the measured lengths", from.tokens)
+                }
+            }
+        };
+        parts.push(format!("adapter {a}: {verdict} ({})", lengths.join("; ")));
+    }
+    let reason = if parts.is_empty() { "no graphics adapter to try".to_string() } else { parts.join("; ") };
+    (best.map(|(a, from, _)| (a, from)), reason)
+}
+
+/// Graphics failures in a row after which a model stays on the CPU (chat model, image encoder,
+/// search model).
 pub const FAILURES_TO_KEEP_CPU: u32 = 3;
 
 /// The failure count after one more failure, and whether the CPU is kept from now on; a

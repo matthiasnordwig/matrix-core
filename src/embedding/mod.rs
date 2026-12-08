@@ -46,6 +46,12 @@ pub mod vision_directml;
 /// Where the image encoder runs: measured on the first image, fallback to the CPU.
 #[cfg(feature = "onnx")]
 pub mod vision_way;
+/// What the measured DirectML ways share (start, events, a run with a time limit).
+#[cfg(feature = "onnx")]
+pub mod graphics_way;
+/// Where the search model's passages run: CPU, or from a measured length on a DirectML adapter.
+#[cfg(feature = "onnx")]
+pub mod passage_way;
 /// Minimal reader for ONNX model files (graph nodes, attributes, int64 initializers), pure.
 pub mod onnx_proto;
 
@@ -92,3 +98,5 @@ mod tests_onnx_proto;
 mod tests_vision_directml;
 #[cfg(all(test, feature = "onnx"))]
 mod tests_onnx;
+#[cfg(all(test, feature = "onnx"))]
+mod tests_passage_way;

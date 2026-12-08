@@ -8,9 +8,11 @@
 //! the CPU. A graphics provider that cannot start (no DirectX 12 device, missing `DirectML.dll`)
 //! leaves the session on the CPU: ONNX Runtime falls back by itself, so a load never fails for it.
 //! Every model loads on the CPU (measured: the graphics unit was slower or failed, `handbuch/core.md`
-//! "Rechenweg") except the image encoder, which measures DirectML against the CPU on its first image
-//! and runs on the adapter it chose ([`session_on_adapter`], `vision.rs`); otherwise the graphics unit
-//! is asked for only by the measurements (`examples/onnx_unit_bench.rs`, services `paddle_measure.rs`).
+//! "Rechenweg") except two ways measured per device on the adapter they chose
+//! ([`session_on_adapter`]): the image encoder on its first image (`vision_way.rs`) and the search
+//! model's stored passages from a measured length on (`passage_way.rs`; questions stay on the CPU);
+//! otherwise the graphics unit is asked for only by the measurements (`examples/onnx_unit_bench.rs`,
+//! services `paddle_measure.rs`).
 
 use ort::session::builder::{GraphOptimizationLevel, SessionBuilder};
 use ort::session::Session;
