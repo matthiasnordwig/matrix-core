@@ -68,6 +68,7 @@ mod evidence;
 mod evidence_rounds;
 mod evidence_cases;
 mod evidence_case_items;
+mod evidence_transfer;
 mod evidence_models;
 mod places;
 #[cfg(test)]
@@ -487,3 +488,5 @@ mod place_scene_tests;
 mod saved_scope_tests;
 #[cfg(test)]
 mod evidence_tests;
+#[cfg(test)]
+mod evidence_transfer_tests;

@@ -169,3 +169,23 @@ pub struct CaseItem {
     /// Only the checksum, without the file (data of other people, plan §7).
     pub hash_only: bool,
 }
+
+/// A round as received: its root, size, when it was sent and the calendars’ answers (blocks follow with `update_round`).
+#[derive(Debug, Clone)]
+pub struct ReceivedRound {
+    pub root: [u8; 32],
+    pub leaves: i64,
+    pub sent_at: i64,
+    pub calendars: BTreeMap<String, Vec<u8>>,
+}
+
+/// A row as received, after its proof checked.
+#[derive(Debug, Clone)]
+pub struct ReceivedEvidence<'a> {
+    pub row: &'a Row,
+    pub document_id: Option<i64>,
+    pub context_id: Option<i64>,
+    /// existing | new | changed | capture (checked by the caller)
+    pub why: &'a str,
+    pub seen_at: i64,
+}

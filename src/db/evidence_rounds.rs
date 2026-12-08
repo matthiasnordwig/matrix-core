@@ -247,6 +247,6 @@ impl Database {
 }
 
 /// The row id in a proof's associated data: both keys, so a path copied to another row or round does not open.
-fn proof_aad_id(evidence_id: i64, round_id: i64) -> i64 {
+pub(super) fn proof_aad_id(evidence_id: i64, round_id: i64) -> i64 {
     evidence_id.wrapping_mul(1 << 32).wrapping_add(round_id)
 }
