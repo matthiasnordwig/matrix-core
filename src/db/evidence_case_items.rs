@@ -170,25 +170,28 @@ impl Database {
         Ok(None)
     }
 
-    /// Puts proof `evidence_id` in place of the item of this device at `position` (same position, `shown` new,
-    /// „hash only“ kept): the file again after the document the item showed was deleted. `false` when there is no
-    /// such item, or another item shows that file (a file is in a case at most once). Whether the checksums match is
-    /// the caller's rule (services `evidence/cases.rs`).
-    pub fn replace_case_item(&self, keys: &EvidenceKeys, case_id: i64, position: i64, evidence_id: i64, shown: &str) -> Result<bool> {
-        self.in_savepoint("replace_case_item", || {
-            let local: Option<Option<i64>> = self
+    /// The file of the item at `position` is back in Matrix: its own row (the item's proof, with its earlier time) gets
+    /// the document of row `evidence_id`, so the report finds the original again. Only when the item is of this device,
+    /// its row has no document any more, and row `evidence_id` is the same file (device, path, bytes: the item is the
+    /// one [`Self::case_item_showing_file`] names). The item keeps its row, `shown` and options. `false` otherwise.
+    pub fn reattach_case_item(&self, keys: &EvidenceKeys, case_id: i64, position: i64, evidence_id: i64) -> Result<bool> {
+        self.in_savepoint("reattach_case_item", || {
+            let item: Option<Option<i64>> = self
                 .conn
                 .query_row("SELECT evidence_id FROM evidence_case_items WHERE case_id = ?1 AND position = ?2", params![case_id, position], |r| r.get(0))
                 .optional()?;
-            if !matches!(local, Some(Some(_))) {
-                return Ok(false);
-            }
-            if self.case_item_showing_file(keys, case_id, evidence_id)?.is_some_and(|p| p != position) {
+            let Some(Some(own)) = item else { return Ok(false) };
+            let back: Option<(Option<i64>, Option<i64>)> = self
+                .conn
+                .query_row("SELECT document_id, context_id FROM evidence WHERE id = ?1", [evidence_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            let Some((Some(document), context)) = back else { return Ok(false) };
+            if self.case_item_showing_file(keys, case_id, evidence_id)? != Some(position) {
                 return Ok(false);
             }
             Ok(self.conn.execute(
-                "UPDATE evidence_case_items SET evidence_id = ?1, shown_enc = ?2 WHERE case_id = ?3 AND position = ?4",
-                params![evidence_id, sealed(keys, case_id, position, shown), case_id, position],
+                "UPDATE evidence SET document_id = ?1, context_id = COALESCE(context_id, ?2) WHERE id = ?3 AND document_id IS NULL",
+                params![document, context, own],
             )? == 1)
         })
     }

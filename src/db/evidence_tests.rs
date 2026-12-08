@@ -3,8 +3,7 @@
 //! stored reads back exactly (property, also the leaves), sealed values open only in their own row and column and with
 //! their key version; one open version per file; a round marks its rows sent, `complete` stamped; the 48-h second
 //! round picks only rows whose one round still waits; a file read again (`replace_document_by`) keeps its proofs, and only rows of its content now stand for it and it gets a row of its own also when the bytes have one elsewhere (property over changes, A → B → A, the same content elsewhere); deleting a proof is refused while a case shows it; case items keep
-//! their order and open only in place, the copy of a missing file takes its item's place (v93: the note is sealed in
-//! its case, empty removes it), versions follow the chain both ways; the ledger's refunded transactions only grow.
+//! their order and open only in place (the same file once, a file back, the note: `evidence_case_tests.rs`), versions follow the chain both ways; the ledger's refunded transactions only grow.
 
 use std::collections::BTreeMap;
 
@@ -16,17 +15,17 @@ use crate::db::Database;
 use crate::evidence::keys::{EvidenceKeys, KeyError};
 use crate::evidence::tests::attrappe::{self, Rng};
 
-fn keys() -> EvidenceKeys {
+pub(super) fn keys() -> EvidenceKeys {
     EvidenceKeys::new([(1, &[7u8; 32][..])]).unwrap()
 }
 
-fn context(db: &Database, name: &str) -> i64 {
+pub(super) fn context(db: &Database, name: &str) -> i64 {
     db.create_context(&NewContext { name: name.into(), chunking_strategy: "structural".into(), ..Default::default() })
         .unwrap()
         .id
 }
 
-fn document(db: &Database, ctx: i64, name: &str) -> i64 {
+pub(super) fn document(db: &Database, ctx: i64, name: &str) -> i64 {
     db.create_document(&NewDocument {
         context_id: ctx,
         name: name.into(),
@@ -40,7 +39,7 @@ fn document(db: &Database, ctx: i64, name: &str) -> i64 {
     .id
 }
 
-fn new(rng: &mut Rng, doc: Option<i64>, ctx: Option<i64>) -> NewEvidence {
+pub(super) fn new(rng: &mut Rng, doc: Option<i64>, ctx: Option<i64>) -> NewEvidence {
     NewEvidence { row: attrappe::row(rng), document_id: doc, context_id: ctx, root_id: None, why: EvidenceWhy::New, seen_at: 5 }
 }
 
@@ -506,86 +505,6 @@ proptest! {
             prop_assert!(now.iter().all(|r| r.sha256 == sha && r.document_id == Some(fresh)), "only its own rows of the content now: {:?}", now);
         }
     }
-}
-
-#[test]
-fn a_case_takes_the_same_file_once_also_from_a_copy_noted_later() {
-    // Fable on AP8: the same file in two collections gets a row per document, in two passes (other `seen_at`, so other
-    // `meta_sha256`); both in one case gave two items with the same name, hash and path. The same file is the same
-    // hash, path and device; another path or device is another file.
-    let db = Database::open_in_memory().unwrap();
-    let k = keys();
-    let mut rng = Rng(21);
-    let first = new(&mut rng, None, None);
-    let add = |seen_at: u64, path: Option<&str>, device: Option<&str>| {
-        let mut e = first.clone();
-        e.row.record.rest.seen_at = seen_at as i64;
-        if let Some(p) = path {
-            e.row.record.path = p.into();
-        }
-        if let Some(d) = device {
-            e.row.record.device.device_id = d.into();
-        }
-        db.add_evidence(&k, &e).unwrap().unwrap()
-    };
-    let a = db.add_evidence(&k, &first).unwrap().unwrap();
-    let (copy, elsewhere, other_device) = (add(1, None, None), add(2, Some("/other/place.pdf"), None), add(3, None, Some("dev-2")));
-    let case = db.create_evidence_case(&k, "u-9", "Copies", 3).unwrap();
-    assert_eq!(db.add_case_item(&k, case, a, "{}", false).unwrap(), Some(0));
-    assert_eq!(db.add_case_item(&k, case, copy, "{}", false).unwrap(), None, "the same file, noted a pass later");
-    assert_eq!(db.add_case_item(&k, case, elsewhere, "{}", false).unwrap(), Some(1), "same bytes at another path");
-    assert_eq!(db.add_case_item(&k, case, other_device, "{}", false).unwrap(), Some(2), "same bytes on another device");
-}
-
-#[test]
-fn the_copy_of_a_missing_file_takes_its_place_once() {
-    // AP8: a case showed a file through the row of a document deleted since; the same file added again was refused as
-    // „already in this case“. Now the item that shows it is named, and the new row takes its place (position, „hash
-    // only“ kept) — never when another item shows that file.
-    let db = Database::open_in_memory().unwrap();
-    let k = keys();
-    let mut rng = Rng(23);
-    let first = new(&mut rng, None, None);
-    let mut later = first.clone();
-    later.row.record.rest.seen_at += 1;
-    let (a, b) = (db.add_evidence(&k, &first).unwrap().unwrap(), new(&mut rng, None, None));
-    let b = db.add_evidence(&k, &b).unwrap().unwrap();
-    let copy = db.add_evidence(&k, &later).unwrap().unwrap();
-    let case = db.create_evidence_case(&k, "u-10", "Copy", 1).unwrap();
-    assert_eq!(db.add_case_item(&k, case, b, "{\"name\":\"b\"}", false).unwrap(), Some(0));
-    assert_eq!(db.add_case_item(&k, case, a, "{\"name\":\"a\"}", true).unwrap(), Some(1));
-    assert_eq!(db.case_item_showing_file(&k, case, copy).unwrap(), Some(1), "the same file through another row");
-    assert_eq!(db.case_item_showing_file(&k, case, b).unwrap(), Some(0));
-    assert!(!db.replace_case_item(&k, case, 0, copy, "{}").unwrap(), "item 1 shows that file already");
-    assert!(!db.replace_case_item(&k, case, 7, copy, "{}").unwrap(), "no item there");
-    assert!(db.replace_case_item(&k, case, 1, copy, "{\"name\":\"a2\"}").unwrap());
-    let items = db.case_items(&k, case).unwrap();
-    assert_eq!(items.iter().map(|i| (i.position, i.evidence_id, i.shown.as_str(), i.hash_only)).collect::<Vec<_>>(),
-        vec![(0, Some(b), "{\"name\":\"b\"}", false), (1, Some(copy), "{\"name\":\"a2\"}", true)]);
-    assert!(db.delete_evidence(a).unwrap(), "the old row is in no case any more");
-    // an item of another device has no row here to replace
-    assert_eq!(db.add_remote_case_item(&k, case, "dev-b", 5, "{}").unwrap(), Some(2));
-    assert!(!db.replace_case_item(&k, case, 2, b, "{}").unwrap());
-}
-
-#[test]
-fn the_note_is_sealed_in_its_case_and_empty_removes_it() {
-    let db = Database::open_in_memory().unwrap();
-    let k = keys();
-    db.create_evidence_case(&k, "u-11", "Note", 1).unwrap();
-    db.create_evidence_case(&k, "u-12", "Other", 1).unwrap();
-    assert_eq!(db.case_note(&k, "u-11").unwrap(), Some(CaseNote::default()));
-    assert_eq!(db.case_note(&k, "nope").unwrap(), None);
-    assert!(!db.set_case_note(&k, "nope", "x", 1).unwrap());
-    assert!(db.set_case_note(&k, "u-11", "Zeuge: Nachbar, 14 Uhr\nzweite Zeile", 1_765_000_000_000).unwrap());
-    assert_eq!(db.case_note(&k, "u-11").unwrap().unwrap(), CaseNote { text: "Zeuge: Nachbar, 14 Uhr\nzweite Zeile".into(), at: Some(1_765_000_000_000) });
-    let stored: String = db.conn.query_row("SELECT note_enc FROM evidence_cases WHERE uuid = 'u-11'", [], |r| r.get(0)).unwrap();
-    assert!(!stored.contains("Zeuge") && stored.starts_with("1:"), "sealed, with its key version");
-    // moved to another case it does not open
-    db.conn.execute("UPDATE evidence_cases SET note_enc = (SELECT note_enc FROM evidence_cases WHERE uuid = 'u-11') WHERE uuid = 'u-12'", []).unwrap();
-    assert!(db.case_note(&k, "u-12").is_err());
-    assert!(db.set_case_note(&k, "u-11", "", 2).unwrap());
-    assert_eq!(db.case_note(&k, "u-11").unwrap(), Some(CaseNote::default()), "empty = no note, no time");
 }
 
 #[test]
