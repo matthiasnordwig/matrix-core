@@ -471,7 +471,7 @@ proptest! {
     /// Fable on AP8: a file read again took its old proofs along, and status and case showed the proof of the old
     /// content as that of the file now — for good when the new content already had a row (the same file in another
     /// collection, or a change back A → B → A). Over any order of changes, stamps and a copy elsewhere: the rows of
-    /// the current content are exactly those with its hash, own first; an older content is never among them.
+    /// the current content are the file's own with its hash; an older content or a copy elsewhere is never among them.
     #[test]
     fn only_rows_of_the_content_now_stand_for_a_file(
         changes in prop::collection::vec((0u8..3, any::<bool>()), 1..7),
@@ -502,11 +502,8 @@ proptest! {
             }
             let now = db.evidence_of_current(fresh).unwrap();
             let sha = content(c).1;
-            prop_assert!(!now.is_empty(), "the content now has a row (marked or known)");
-            prop_assert!(now.iter().all(|r| r.sha256 == sha), "only the content now: {:?}", now);
-            let own = now.iter().take_while(|r| r.document_id == Some(fresh)).count();
-            prop_assert!(now[own..].iter().all(|r| r.document_id != Some(fresh)), "own rows first");
-            prop_assert!(own > 0, "the file has a row of its own, even when its bytes have one elsewhere");
+            prop_assert!(!now.is_empty(), "the file has a row of its own, even when its bytes have one elsewhere");
+            prop_assert!(now.iter().all(|r| r.sha256 == sha && r.document_id == Some(fresh)), "only its own rows of the content now: {:?}", now);
         }
     }
 }

@@ -139,21 +139,28 @@ impl Database {
         Ok(rows)
     }
 
-    /// The rows of the content `document_id` holds now, its own before those of other places with the same content (a
-    /// proof is about the bytes), newest first. The content is the hash of its confirmed places; a document without a
-    /// place keeps the content of its newest row. Rows of an older content are not among them: they give „changed since
-    /// stamp“ only, never the status or a case's proof of the file as it is now (plan §4).
+    /// The rows of the document `document_id` of the content it holds now, newest first. The content is the hash of
+    /// its confirmed places; a document without a place keeps the content of its newest row. Rows of an older content
+    /// are not among them: they give „changed since stamp“ only, never the status or a case's proof of the file as it
+    /// is now (plan §4). Rows of a copy elsewhere neither: they carry another file's path, device and place, and their
+    /// time is not this file's (it gets its own row, [`Self::evidence_candidates`]).
     pub fn evidence_of_current(&self, document_id: i64) -> Result<Vec<EvidenceInfo>> {
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT {INFO_COLUMNS} FROM evidence WHERE sha256 IN (
+            "SELECT {INFO_COLUMNS} FROM evidence WHERE document_id = ?1 AND sha256 IN (
                  SELECT sha256 FROM source_files WHERE document_id = ?1 AND pending = 0
                  UNION ALL
                  SELECT sha256 FROM (SELECT sha256 FROM evidence WHERE document_id = ?1 ORDER BY id DESC LIMIT 1)
                   WHERE NOT EXISTS (SELECT 1 FROM source_files WHERE document_id = ?1 AND pending = 0))
-             ORDER BY document_id IS ?1 DESC, id DESC"
+             ORDER BY id DESC"
         ))?;
         let rows = stmt.query_map([document_id], info)?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// When the bytes `sha256` were first noted as stock (`why = existing`, ms), if ever: a copy of them in a document
+    /// read before then was stock too (`enqueue`).
+    pub fn evidence_stock_seen(&self, sha256: &str) -> Result<Option<i64>> {
+        Ok(self.conn.query_row("SELECT MIN(seen_at) FROM evidence WHERE sha256 = ?1 AND why = 'existing'", [sha256], |r| r.get(0))?)
     }
 
     /// Whether a file hash has any row (vormerken skips known content quickly).
