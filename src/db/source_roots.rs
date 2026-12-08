@@ -96,7 +96,14 @@ pub(crate) fn assign_root_ids_in(conn: &rusqlite::Connection, context_id: i64) -
 /// `path` with the prefix `from` replaced by `to`, component-wise; `None` when `path` is not below `from`.
 pub fn rewrite_prefix(path: &str, from: &str, to: &str) -> Option<String> {
     let rest = Path::new(path).strip_prefix(from).ok()?;
-    Some(if rest.as_os_str().is_empty() { to.to_string() } else { Path::new(to).join(rest).display().to_string() })
+    if rest.as_os_str().is_empty() {
+        return Some(to.to_string());
+    }
+    // The place keeps its own separators after the root: a joined path would put `\` into `/` paths on Windows.
+    match path.strip_prefix(from.trim_end_matches(['/', '\\'])) {
+        Some(tail) if tail.starts_with(['/', '\\']) => Some(format!("{}{tail}", to.trim_end_matches(['/', '\\']))),
+        _ => Some(Path::new(to).join(rest).display().to_string()),
+    }
 }
 
 impl Database {

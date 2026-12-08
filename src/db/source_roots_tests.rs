@@ -219,3 +219,14 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn a_moved_place_keeps_its_separators() {
+    assert_eq!(rewrite_prefix("/old/Docs/x/a.pdf", "/old/Docs", "/new/Docs").as_deref(), Some("/new/Docs/x/a.pdf"));
+    assert_eq!(rewrite_prefix("/old/Docs/x/a.pdf", "/old/Docs/", "/new/Docs/").as_deref(), Some("/new/Docs/x/a.pdf"));
+    assert_eq!(rewrite_prefix("/a.pdf", "/", "/v").as_deref(), Some("/v/a.pdf"));
+    assert_eq!(rewrite_prefix("/old/Docs", "/old/Docs", "/new").as_deref(), Some("/new"));
+    assert_eq!(rewrite_prefix("/old/Docsy/b.pdf", "/old/Docs", "/new"), None);
+    #[cfg(windows)]
+    assert_eq!(rewrite_prefix(r"C:\Docs\x\a.pdf", r"C:\Docs", r"\\srv\share\Docs").as_deref(), Some(r"\\srv\share\Docs\x\a.pdf"));
+}
