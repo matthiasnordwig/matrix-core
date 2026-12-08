@@ -202,6 +202,20 @@ fn a_failed_round_opens_rows_in_no_other_live_round() {
 }
 
 #[test]
+fn rows_noted_after_a_point_count_once_they_went_out() {
+    let db = Database::open_in_memory().unwrap();
+    let k = keys();
+    let mut rng = Rng(9);
+    assert_eq!(db.last_evidence_id().unwrap(), 0);
+    let before = db.add_evidence(&k, &new(&mut rng, None, None)).unwrap().unwrap();
+    assert_eq!(db.last_evidence_id().unwrap(), before);
+    let later: Vec<i64> = (0..2).map(|_| db.add_evidence(&k, &new(&mut rng, None, None)).unwrap().unwrap()).collect();
+    assert_eq!(db.evidence_out_after(before).unwrap(), 0, "open rows do not count");
+    db.record_round(&k, &round(3, vec![(before, vec![]), (later[0], vec![])], 100)).unwrap();
+    assert_eq!(db.evidence_out_after(before).unwrap(), 1, "only the later row that went out");
+}
+
+#[test]
 fn one_program_holds_the_lease() {
     let db = Database::open_in_memory().unwrap();
     assert!(db.try_evidence_lease("a", 1_000, 60_000).unwrap());

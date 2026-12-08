@@ -122,6 +122,16 @@ impl Database {
         Ok(ids)
     }
 
+    /// The newest row's id (0 without rows): rows noted later have a larger one.
+    pub fn last_evidence_id(&self) -> Result<i64> {
+        Ok(self.conn.query_row("SELECT COALESCE(MAX(id), 0) FROM evidence", [], |r| r.get(0))?)
+    }
+
+    /// Rows noted after row `after_id` that went out (no longer open): „Stamp now“ for files still to be added.
+    pub fn evidence_out_after(&self, after_id: i64) -> Result<i64> {
+        Ok(self.conn.query_row("SELECT COUNT(*) FROM evidence WHERE id > ?1 AND state <> 'open'", [after_id], |r| r.get(0))?)
+    }
+
     /// The versions stamped (or on their way) for a document, newest first.
     pub fn evidence_of_document(&self, document_id: i64) -> Result<Vec<EvidenceInfo>> {
         let mut stmt = self.conn.prepare(&format!("SELECT {INFO_COLUMNS} FROM evidence WHERE document_id = ?1 ORDER BY id DESC"))?;
