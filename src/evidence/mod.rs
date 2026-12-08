@@ -9,7 +9,7 @@
 //! - `ots.rs`: `.ots` and timestamp trees, read strictly (canonical form, limits) and written.
 //! - `calendar.rs`: what a calendar's HTTP answer means (stamp, still open, refused, invalid).
 //! - `block.rs`: header, proof of work, the fixed lower bound of the difficulty, the 11 following blocks.
-//! - `date.rs`: the one date function `proof_day`.
+//! - `date.rs`: the one date function `proof_time`.
 //! - `proof.rs`: a leaf's `.ots` over its rounds; checking a `.ots` against stored headers.
 //! - `keys.rs`: the fixed evidence key with versions (procedure only; the secrets come from the app repo).
 //! - `stored.rs`: a row's record and nonces as stored (canonical field groups, nonces as hex).

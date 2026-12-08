@@ -2,7 +2,8 @@
 //! with wrong work, below the fixed bound (also a following block), broken chain → refused; real older blocks above
 //! the bound → accepted; explorer double that lies, disagrees, gives the wrong height or an orphan → never a date;
 //! calendars confirming in different blocks and the 48-h second round → the earliest fully checked confirmation;
-//! the date property over random times and zones, and fixed cases for day boundaries and daylight saving.
+//! the time property over random times and zones (rounded up to the minute, never before the day of either instant,
+//! local time and offset give back the instant), and fixed cases for day boundaries and daylight saving.
 //!
 //! Real headers (`fixtures/headers-<height>.txt`, "height hex" per line): blocks 830 000–830 011 (February 2024) and
 //! 600 000–600 011 (October 2019), fetched 2026-12-07 from blockstream.info and mempool.space, both identical.
@@ -11,7 +12,7 @@ use proptest::prelude::*;
 
 use super::attrappe::{self, floor, mine, verify_own, Calendar, Chain, Rng, EASY};
 use crate::evidence::block::{check_block, check_block_with, target, BlockError, CheckedBlock, Floor, Header, FOLLOW};
-use crate::evidence::date::{proof_day, proof_instant, time_zone, DateError};
+use crate::evidence::date::{proof_instant, proof_time, round_up_to_minute, time_zone, DateError};
 use crate::evidence::fields::Group;
 use crate::evidence::merkle::Tree;
 use crate::evidence::proof::{assemble, RoundProof, StoredBlock};
@@ -47,14 +48,17 @@ fn compact_targets_as_bitcoin_core() {
 fn real_block_above_the_bound_is_accepted_and_dated() {
     let h = real(830_000);
     let b = check_block(830_000, h[0].merkle_root(), &h, &h).unwrap();
-    // block time 2024-02-11 18:17:37 UTC, median of the 11 following 20:05:36 UTC
-    let utc = proof_day(&b, "UTC").unwrap();
-    assert_eq!(utc.day.to_string(), "2024-02-11");
-    assert_eq!(utc.statement(), "existed no later than 2024-02-11 (Bitcoin block 830000)");
+    // block time 2024-02-11 18:17:37 UTC, median of the 11 following 20:05:36 UTC → 20:06, rounded up
+    let utc = proof_time(&b, "UTC").unwrap();
+    assert_eq!(utc.day().to_string(), "2024-02-11");
+    assert_eq!(utc.statement(), "existed no later than 2024-02-11 20:06 UTC (Bitcoin block 830000)");
     assert_eq!(utc.block_time_utc(), "2024-02-11 18:17 UTC");
-    assert_eq!(proof_day(&b, "Asia/Tokyo").unwrap().day.to_string(), "2024-02-12");
-    assert_eq!(proof_day(&b, "America/Los_Angeles").unwrap().day.to_string(), "2024-02-11");
-    assert_eq!(proof_day(&b, "Mars/Olympus"), Err(DateError::UnknownZone("Mars/Olympus".into())));
+    let tokyo = proof_time(&b, "Asia/Tokyo").unwrap();
+    assert_eq!(tokyo.statement(), "existed no later than 2024-02-12 05:06 Asia/Tokyo (UTC+09:00, Bitcoin block 830000)");
+    assert_eq!(proof_time(&b, "America/Los_Angeles").unwrap().local(), "2024-02-11 12:06");
+    assert_eq!(proof_time(&b, "America/St_Johns").unwrap().offset(), "UTC-03:30");
+    assert_eq!(proof_time(&b, "Asia/Kathmandu").unwrap().offset(), "UTC+05:45");
+    assert_eq!(proof_time(&b, "Mars/Olympus"), Err(DateError::UnknownZone("Mars/Olympus".into())));
 }
 
 #[test]
@@ -270,7 +274,8 @@ fn dated(t: u32, m: u32) -> CheckedBlock {
 
 #[test]
 fn day_boundaries_and_daylight_saving() {
-    let day = |t, m, z| proof_day(&dated(t, m), z).unwrap().day.to_string();
+    let day = |t, m, z| proof_time(&dated(t, m), z).unwrap().day().to_string();
+    let at = |t, m, z| { let p = proof_time(&dated(t, m), z).unwrap(); format!("{} {}", p.local(), p.offset()) };
     // 2026-03-28 23:30 / 23:40 UTC: still the 28th in UTC, already the 29th in Berlin (CET, UTC+1)
     assert_eq!(day(1_774_740_600, 1_774_741_200, "UTC"), "2026-03-28");
     assert_eq!(day(1_774_740_600, 1_774_741_200, "Europe/Berlin"), "2026-03-29");
@@ -286,6 +291,16 @@ fn day_boundaries_and_daylight_saving() {
     assert_eq!(day(1_793_507_400, 1_793_507_400, "America/New_York"), "2026-11-01");
     // 2026-03-29 00:30 UTC, before Berlin's switch at 01:00 UTC: 01:30 CET
     assert_eq!(day(1_774_744_200, 1_774_744_200, "Europe/Berlin"), "2026-03-29");
+    // spring forward: 00:59:01 UTC is 01:59:01 CET, rounded up to 01:00 UTC = 03:00 CEST (02:xx does not exist)
+    assert_eq!(at(1_774_745_941, 1_774_745_941, "Europe/Berlin"), "2026-03-29 03:00 UTC+02:00");
+    // fall back: 02:30 occurs twice on 2026-10-25 in Berlin, the offset tells which
+    assert_eq!(at(1_792_888_200, 1_792_888_200, "Europe/Berlin"), "2026-10-25 02:30 UTC+02:00");
+    assert_eq!(at(1_792_891_800, 1_792_891_800, "Europe/Berlin"), "2026-10-25 02:30 UTC+01:00");
+    // rounded up, never down: a full minute stays, 1 s past goes to the next; 23:59:30 becomes the next day
+    assert_eq!(at(1_796_682_600, 1_796_682_600, "UTC"), "2026-12-07 22:30 UTC+00:00");
+    assert_eq!(at(1_796_682_601, 1_796_682_601, "UTC"), "2026-12-07 22:31 UTC+00:00");
+    assert_eq!(day(1_796_687_970, 1_796_687_970, "UTC"), "2026-12-08");
+    assert_eq!(round_up_to_minute(-61), -60);
 }
 
 const ZONES: [&str; 9] = [
@@ -337,28 +352,35 @@ proptest! {
         }
     }
 
-    /// The day: in every zone, the day whose local span holds the later of block time and median — computed the
-    /// other way round, from the day's start in that zone (daylight saving, odd offsets, date-line zones).
+    /// The time: in every zone the later of block time and median, rounded up to the full minute (never before it,
+    /// less than a minute after); its day holds that minute, computed the other way round from the day's start in the
+    /// zone, and is never before the day of either instant; date, time of day and offset as written give back exactly
+    /// that instant (daylight saving both ways, odd offsets, date-line zones).
     #[test]
-    fn day_holds_the_later_instant(t in 1_500_000_000u32..2_200_000_000, jitter in proptest::collection::vec(-7200i64..7200, 11), z in 0usize..ZONES.len()) {
+    fn time_is_the_later_instant_rounded_up(t in 1_500_000_000u32..2_200_000_000, jitter in proptest::collection::vec(-7200i64..7200, 11), z in 0usize..ZONES.len()) {
         let follow: Vec<u32> = jitter.iter().map(|j| (i64::from(t) + j) as u32).collect();
         let mut times = [0u32; 12];
         times[0] = t;
         times[1..].copy_from_slice(&follow);
         let h = chain_of([EASY; 12], times, [5; 32]);
         let b = check_block_with(1, &[5; 32], &h, &h, floor()).unwrap();
-        let d = proof_day(&b, ZONES[z]).unwrap();
+        let p = proof_time(&b, ZONES[z]).unwrap();
         let tz = time_zone(ZONES[z]).unwrap();
-        let start = d.day.to_zoned(tz.clone()).unwrap().timestamp().as_second();
-        let next = d.day.tomorrow().unwrap().to_zoned(tz.clone()).unwrap().timestamp().as_second();
         let mut s = follow.clone();
         s.sort_unstable();
         let later = i64::from(t.max(s[5]));
-        prop_assert!(start <= later && later < next, "{} not in [{start}, {next})", later);
-        // never earlier than the day of either instant
+        let at = p.at.timestamp().as_second();
+        prop_assert!(at >= later && at - later < 60 && at % 60 == 0, "{} for {}", at, later);
+        let start = p.day().to_zoned(tz.clone()).unwrap().timestamp().as_second();
+        let next = p.day().tomorrow().unwrap().to_zoned(tz.clone()).unwrap().timestamp().as_second();
+        prop_assert!(start <= at && at < next, "{} not in [{start}, {next})", at);
         for x in [i64::from(t), i64::from(s[5])] {
             let own = jiff::Timestamp::from_second(x).unwrap().to_zoned(tz.clone()).date();
-            prop_assert!(d.day >= own);
+            prop_assert!(p.day() >= own);
         }
+        let written = format!("{}:00{}", p.local(), p.offset().trim_start_matches("UTC"));
+        let back: jiff::Timestamp = written.replace(' ', "T").parse().unwrap();
+        prop_assert_eq!(back.as_second(), at, "{}", written);
+        prop_assert_eq!(p.zone.as_str(), ZONES[z]);
     }
 }

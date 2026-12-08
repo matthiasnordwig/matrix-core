@@ -86,7 +86,7 @@ pub struct Verdict {
 }
 
 impl Verdict {
-    /// The confirmation the proof's date comes from (`date::proof_day`); `None` while any stored block fails the
+    /// The confirmation the proof's date comes from (`date::proof_time`); `None` while any stored block fails the
     /// check: then the proof is shown as damaged, never as „stamped“.
     pub fn earliest(&self) -> Option<&CheckedBlock> {
         self.best.as_ref().filter(|_| self.failed.is_empty())

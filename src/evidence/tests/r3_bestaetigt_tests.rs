@@ -12,7 +12,7 @@
 
 use crate::evidence::block::{check_block, CheckedBlock, Header, FOLLOW};
 use crate::evidence::calendar::{read_answer, CalendarAnswer};
-use crate::evidence::date::proof_day;
+use crate::evidence::date::proof_time;
 use crate::evidence::ots::{self, Attestation, DetachedFile, Timestamp};
 use crate::evidence::proof::{verify, StoredBlock};
 
@@ -97,7 +97,7 @@ fn reference_upgraded_files_verify_with_block_and_day() {
         let best = v.earliest().unwrap_or_else(|| panic!("{name}: {v:?}"));
         assert_eq!(best.height(), HEIGHT, "{name}");
         assert!(v.failed.is_empty() && v.unchecked.is_empty(), "{name}: {v:?}");
-        assert_eq!(proof_day(best, "UTC").unwrap().day.to_string(), "2026-12-07", "{name}");
+        assert_eq!(proof_time(best, "UTC").unwrap().day().to_string(), "2026-12-07", "{name}");
     }
 }
 

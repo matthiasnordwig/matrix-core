@@ -13,7 +13,7 @@
 
 use super::block::{check_block_with, without_line_end, CheckedBlock, Floor, Header};
 use super::calendar::{read_answer, CalendarAnswer};
-use super::date::proof_day;
+use super::date::proof_time;
 use super::fields::{Group, GroupValue};
 use super::ots::{self, DetachedFile};
 use super::stored::{nonces_text, read_row, record_text};
@@ -79,9 +79,10 @@ fn blockkopf(data: &[u8]) -> usize {
     let again = CheckedBlock::recheck_with(7, &first.0, &b.follow_bytes(), first.merkle_root(), floor);
     assert_eq!(again.as_ref(), Ok(&b), "stored headers do not check again");
     for zone in ["UTC", "Europe/Berlin", "Pacific/Kiritimati", "Pacific/Pago_Pago"] {
-        let d = proof_day(&b, zone).expect("bundled zone");
+        let d = proof_time(&b, zone).expect("bundled zone");
         let tz = super::date::time_zone(zone).expect("bundled zone");
-        assert!(d.day >= d.block_time.to_zoned(tz).date(), "proof day before the block's own day");
+        assert!(d.day() >= d.block_time.to_zoned(tz).date(), "proof day before the block's own day");
+        assert!(d.at.timestamp() >= d.block_time && d.at.timestamp().as_second() % 60 == 0, "not rounded up to the minute");
     }
     rest.len()
 }
