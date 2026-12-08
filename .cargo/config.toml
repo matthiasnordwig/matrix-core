@@ -1,7 +1,0 @@
-# Read only by Cargo runs inside core/ (CI, standalone tests); the app's builds start in app/
-# and never see this file.
-[env]
-# llama-cpp-sys-2 passes CMAKE_* variables to CMake. Upstream llama.cpp looks for OpenSSL for its
-# HTTPS client, finds Homebrew's 3.6 on macOS and fails to compile cpp-httplib (`const X509_NAME`).
-# Matrix downloads models itself; the app's vendored copy turns this off the same way (LLAMA_OPENSSL=OFF).
-CMAKE_DISABLE_FIND_PACKAGE_OpenSSL = "TRUE"

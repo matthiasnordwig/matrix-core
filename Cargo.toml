@@ -70,7 +70,11 @@ jiff-tzdb = "0.1"
 # Image decode/resize for the vision embedder (`embedding/vision.rs`); already in
 # the graph via pdf_oxide, so no extra build cost.
 image = { version = "0.25", optional = true, default-features = false, features = ["png", "jpeg"] }
-llama-cpp-2 = { version = "0.1.162", optional = true, default-features = false }
+# The app replaces llama-cpp-2 / llama-cpp-sys-2 by its vendored copies (app/Cargo.toml, `[patch.crates-io]`), whose
+# Matrix additions (Jinja chat template, architecture list) `gguf` uses: so `gguf*` builds only inside the app
+# workspace (or with `--config` patches to app/src-tauri/patches/, COMPILER_GUIDE.md). The requirement names the newest
+# version on crates.io, so core alone (CI, without `gguf`) still resolves; scripts/llama_aktualisieren.py keeps it.
+llama-cpp-2 = { version = "0.1.161", optional = true, default-features = false }
 
 # Apple-only: re-add the CoreML execution provider. iOS runs on the ANE via
 # CoreML; macOS may honor a per-model CoreML/ANE setting (see embedding/onnx.rs).

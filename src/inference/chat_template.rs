@@ -45,6 +45,10 @@ fn render_turns(model: &LlamaModel, messages: &[(&str, &str)]) -> Result<String,
 /// tokenizer must not add a second one.
 pub fn starts_with_bos(model: &LlamaModel, prompt: &str) -> bool {
     let vocab = model.vocab();
+    // A model without a BOS token reports -1; llama.cpp would throw on it.
+    if vocab.bos().0 < 0 {
+        return false;
+    }
     String::from_utf8(vocab.token_to_piece(vocab.bos(), true, None))
         .ok()
         .is_some_and(|bos| !bos.is_empty() && prompt.starts_with(&bos))
