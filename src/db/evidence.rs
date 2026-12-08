@@ -56,7 +56,7 @@ impl Database {
             }
             if let Some(doc) = e.document_id {
                 // open rows are in no round and no case: replaced, not kept
-                self.conn.execute("DELETE FROM evidence WHERE document_id = ?1 AND state = 'open' AND sha256 <> ?2", params![doc, sha])?;
+                self.drop_open_versions(doc, &sha)?;
             }
             self.conn.execute(
                 "INSERT INTO evidence (sha256, byte_size, meta_sha256, meta_enc, nonces_enc, device_id, document_id,
@@ -185,6 +185,36 @@ impl Database {
             self.conn.execute("UPDATE evidence SET superseded_by = ?1 WHERE superseded_by = ?2", params![next, id])?;
             Ok(self.conn.execute("DELETE FROM evidence WHERE id = ?1", [id])? == 1)
         })
+    }
+
+    /// Deletes the open versions of document `doc` other than content `sha` (in no round and no case); an older
+    /// version pointing to one loses the pointer, the caller points it to the newest.
+    fn drop_open_versions(&self, doc: i64, sha: &str) -> Result<()> {
+        const OPEN: &str = "SELECT id FROM evidence WHERE document_id = ?1 AND state = 'open' AND sha256 <> ?2";
+        self.conn.execute(&format!("UPDATE evidence SET superseded_by = NULL WHERE superseded_by IN ({OPEN})"), params![doc, sha])?;
+        self.conn.execute(&format!("DELETE FROM evidence WHERE id IN ({OPEN})"), params![doc, sha])?;
+        Ok(())
+    }
+
+    /// Hands the proofs of document `old` to `new`, the same file read again (`replace_document_by`, plan §4
+    /// „Löschen und Ändern“): with `new` already marked, its open older versions go and the others point to `new`'s
+    /// newest row, as [`Self::add_evidence`] does within one document; otherwise the next marking links them.
+    pub(super) fn hand_evidence_over(&self, old: i64, new: i64) -> Result<()> {
+        let newest: Option<(i64, String)> = self
+            .conn
+            .query_row("SELECT id, sha256 FROM evidence WHERE document_id = ?1 ORDER BY id DESC LIMIT 1", [new], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        if let Some((id, sha)) = newest {
+            self.drop_open_versions(old, &sha)?;
+            self.conn.execute(
+                "UPDATE evidence SET superseded_by = ?1 WHERE document_id = ?2 AND sha256 <> ?3 AND superseded_by IS NULL",
+                params![id, old, sha],
+            )?;
+        }
+        self.conn.execute("UPDATE evidence SET document_id = ?2 WHERE document_id = ?1", [old, new])?;
+        Ok(())
     }
 
     /// Files present with a hash whose content has no proof yet, at most `limit`: places of documents (finished

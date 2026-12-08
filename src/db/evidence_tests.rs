@@ -2,7 +2,7 @@
 //! table and adds the five; a proof outlives its document and collection (never a cascade from elsewhere); what is
 //! stored reads back exactly (property, also the leaves), sealed values open only in their own row and column and with
 //! their key version; one open version per file; a round marks its rows sent, `complete` stamped; the 48-h second
-//! round picks only rows whose one round still waits; deleting a proof is refused while a case shows it; case items keep
+//! round picks only rows whose one round still waits; a file read again (`replace_document_by`) keeps its proofs; deleting a proof is refused while a case shows it; case items keep
 //! their order and open only in place, versions follow the chain both ways; the ledger's
 //! refunded transactions only grow.
 
@@ -393,4 +393,43 @@ fn versions_follow_the_chain_both_ways() {
     assert_eq!(of(ids[1]), vec![ids[0], ids[2]]);
     assert_eq!(of(ids[0]), vec![ids[1], ids[2]]);
     assert!(of(ids[3]).is_empty(), "another file");
+}
+
+#[test]
+fn a_file_read_again_keeps_its_proofs_and_shows_the_change() {
+    // Found in AP8 on Windows: a changed file in a folder became a new document and its sent proof lost the document.
+    let db = Database::open_in_memory().unwrap();
+    let k = keys();
+    let ctx = context(&db, "c");
+    let mut rng = Rng(11);
+    for marked_before in [true, false] {
+        let old = document(&db, ctx, "a.txt");
+        let sent = db.add_evidence(&k, &new(&mut rng, Some(old), Some(ctx))).unwrap().unwrap();
+        db.record_round(&k, &round(if marked_before { 2 } else { 3 }, vec![(sent, vec![])], 10)).unwrap();
+        let open = db.add_evidence(&k, &new(&mut rng, Some(old), Some(ctx))).unwrap().unwrap();
+        let fresh = document(&db, ctx, "a.txt");
+        let newer = marked_before.then(|| db.add_evidence(&k, &new(&mut rng, Some(fresh), Some(ctx))).unwrap().unwrap());
+        db.replace_document_by(old, fresh).unwrap();
+        let newer = newer.unwrap_or_else(|| db.add_evidence(&k, &new(&mut rng, Some(fresh), Some(ctx))).unwrap().unwrap());
+        let rows = db.evidence_of_document(fresh).unwrap();
+        assert_eq!(rows.iter().map(|e| e.id).collect::<Vec<_>>(), vec![newer, sent], "marked before: {marked_before}");
+        assert_eq!(db.evidence_info(sent).unwrap().unwrap().superseded_by, Some(newer));
+        assert!(db.evidence_info(open).unwrap().is_none(), "the old open version went");
+    }
+}
+
+#[test]
+fn a_third_version_replaces_the_open_second_one_the_sent_first_points_to() {
+    // Found in AP8: the open second version could not go while the sent first pointed to it (foreign key).
+    let db = Database::open_in_memory().unwrap();
+    let k = keys();
+    let ctx = context(&db, "c");
+    let doc = document(&db, ctx, "a.txt");
+    let mut rng = Rng(12);
+    let first = db.add_evidence(&k, &new(&mut rng, Some(doc), Some(ctx))).unwrap().unwrap();
+    db.record_round(&k, &round(4, vec![(first, vec![])], 10)).unwrap();
+    let second = db.add_evidence(&k, &new(&mut rng, Some(doc), Some(ctx))).unwrap().unwrap();
+    let third = db.add_evidence(&k, &new(&mut rng, Some(doc), Some(ctx))).unwrap().unwrap();
+    assert!(db.evidence_info(second).unwrap().is_none());
+    assert_eq!(db.evidence_info(first).unwrap().unwrap().superseded_by, Some(third));
 }

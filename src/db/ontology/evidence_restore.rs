@@ -133,6 +133,8 @@ impl Database {
                   WHERE document_id = ?1 AND sha256 IN (SELECT sha256 FROM source_files WHERE document_id = ?2)",
                 [old, new],
             )?;
+            // The timestamp proofs of the file stay with it: a new version shows "changed since stamp" (plan §4).
+            self.hand_evidence_over(old, new)?;
             self.conn.execute("DELETE FROM documents WHERE id = ?1", [old])?;
             self.conn.execute("UPDATE source_files SET pending = 0 WHERE document_id = ?1", [new])?;
             match graph {
