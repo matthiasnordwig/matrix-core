@@ -38,7 +38,7 @@ fn read_calendars(text: &str) -> Result<BTreeMap<String, Vec<u8>>> {
 
 impl Database {
     /// Records a round the calendars answered: the round with their answers, each row's path, the rows `sent`
-    /// (rows already sent stay so: a second round after 48 h). One savepoint.
+    /// (rows already sent stay so: a second round after 48 h; a row gone meanwhile is skipped). One savepoint.
     pub fn record_round(&self, keys: &EvidenceKeys, r: &NewRound) -> Result<i64> {
         self.in_savepoint("record_round", || {
             self.conn.execute(
@@ -49,6 +49,11 @@ impl Database {
             let (version, cal) = keys.seal("stamp_rounds", "calendars_enc", id, &calendars_text(&r.calendars));
             self.conn.execute("UPDATE stamp_rounds SET calendars_enc = ?1, key_gen = ?2 WHERE id = ?3", params![cal, version, id])?;
             for (evidence_id, path) in &r.paths {
+                // a row dropped while the calendars answered (its collection taken off stamping) has no proof to keep
+                let there = self.conn.query_row("SELECT 1 FROM evidence WHERE id = ?1", [evidence_id], |_| Ok(())).optional()?.is_some();
+                if !there {
+                    continue;
+                }
                 // the proof's id in the associated data: round and row (the composite key)
                 let (version, enc) = keys.seal("evidence_proofs", "proof_enc", proof_aad_id(*evidence_id, id), &hex(path));
                 self.conn.execute(

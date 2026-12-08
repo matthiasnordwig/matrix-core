@@ -85,6 +85,24 @@ fn proofs_outlive_document_and_collection() {
     assert_eq!(db.proofs_of(&k, id).unwrap().len(), 1);
 }
 
+/// A row dropped while the round asked the calendars (its collection unticked, `drop_open_evidence_of`): the round
+/// is recorded for the other rows all the same, not thrown away on the missing row.
+#[test]
+fn a_round_skips_a_row_dropped_while_the_calendars_answered() {
+    let db = Database::open_in_memory().unwrap();
+    let k = keys();
+    let ctx = context(&db, "c");
+    let (gone, kept) = (document(&db, ctx, "a.txt"), document(&db, ctx, "b.txt"));
+    let mut rng = Rng(21);
+    let gone_row = db.add_evidence(&k, &new(&mut rng, Some(gone), Some(ctx))).unwrap().unwrap();
+    let kept_row = db.add_evidence(&k, &new(&mut rng, Some(kept), Some(ctx))).unwrap().unwrap();
+    assert_eq!(db.drop_open_evidence_of(&[ctx], &[kept]).unwrap(), 1);
+    db.record_round(&k, &round(3, vec![(gone_row, vec![0x08]), (kept_row, vec![0x08])], 10)).unwrap();
+    assert!(db.evidence_info(gone_row).unwrap().is_none());
+    assert_eq!(db.evidence_info(kept_row).unwrap().unwrap().state, "sent");
+    assert_eq!(db.proofs_of(&k, kept_row).unwrap().len(), 1);
+}
+
 #[test]
 fn sealed_values_open_only_in_place_and_with_their_version() {
     let db = Database::open_in_memory().unwrap();
