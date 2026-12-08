@@ -507,3 +507,32 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn a_case_takes_the_same_file_once_also_from_a_copy_noted_later() {
+    // Fable on AP8: the same file in two collections gets a row per document, in two passes (other `seen_at`, so other
+    // `meta_sha256`); both in one case gave two items with the same name, hash and path. The same file is the same
+    // hash, path and device; another path or device is another file.
+    let db = Database::open_in_memory().unwrap();
+    let k = keys();
+    let mut rng = Rng(21);
+    let first = new(&mut rng, None, None);
+    let add = |seen_at: u64, path: Option<&str>, device: Option<&str>| {
+        let mut e = first.clone();
+        e.row.record.rest.seen_at = seen_at as i64;
+        if let Some(p) = path {
+            e.row.record.path = p.into();
+        }
+        if let Some(d) = device {
+            e.row.record.device.device_id = d.into();
+        }
+        db.add_evidence(&k, &e).unwrap().unwrap()
+    };
+    let a = db.add_evidence(&k, &first).unwrap().unwrap();
+    let (copy, elsewhere, other_device) = (add(1, None, None), add(2, Some("/other/place.pdf"), None), add(3, None, Some("dev-2")));
+    let case = db.create_evidence_case(&k, "u-9", "Copies", 3).unwrap();
+    assert_eq!(db.add_case_item(&k, case, a, "{}", false).unwrap(), Some(0));
+    assert_eq!(db.add_case_item(&k, case, copy, "{}", false).unwrap(), None, "the same file, noted a pass later");
+    assert_eq!(db.add_case_item(&k, case, elsewhere, "{}", false).unwrap(), Some(1), "same bytes at another path");
+    assert_eq!(db.add_case_item(&k, case, other_device, "{}", false).unwrap(), Some(2), "same bytes on another device");
+}

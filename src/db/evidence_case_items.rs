@@ -5,7 +5,7 @@
 //! evidence key; the associated data of an item names case and position, so a value copied to another item does not
 //! open.
 //!
-//! Invariants: a proof is in a case at most once; positions only grow (a removed item leaves a gap, order stays);
+//! Invariants: a file (hash, device, path) is in a case at most once, whichever of its proofs; positions only grow (a removed item leaves a gap, order stays);
 //! deleting a case removes its items (cascade), never a proof.
 
 use rusqlite::{params, OptionalExtension};
@@ -123,15 +123,10 @@ impl Database {
             .collect()
     }
 
-    /// Adds proof `evidence_id` to case `case_id` at the end; `None` when the case shows it already.
+    /// Adds proof `evidence_id` to case `case_id` at the end; `None` when the case shows its file already ([`Self::case_shows_file`]).
     pub fn add_case_item(&self, keys: &EvidenceKeys, case_id: i64, evidence_id: i64, shown: &str, hash_only: bool) -> Result<Option<i64>> {
         self.in_savepoint("add_case_item", || {
-            let known: bool = self.conn.query_row(
-                "SELECT EXISTS (SELECT 1 FROM evidence_case_items WHERE case_id = ?1 AND evidence_id = ?2)",
-                params![case_id, evidence_id],
-                |r| r.get(0),
-            )?;
-            if known {
+            if self.case_shows_file(keys, case_id, evidence_id)? {
                 return Ok(None);
             }
             let position: i64 = self.conn.query_row(
@@ -145,6 +140,33 @@ impl Database {
             )?;
             Ok(Some(position))
         })
+    }
+
+    /// Whether case `case_id` shows the file of proof `evidence_id` already: that proof, or one of the same file — same
+    /// hash, device and path (the path is sealed) — noted at another time, e.g. a copy in another collection noted a
+    /// pass later (`enqueue`).
+    fn case_shows_file(&self, keys: &EvidenceKeys, case_id: i64, evidence_id: i64) -> Result<bool> {
+        let same: Vec<i64> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT e.id FROM evidence_case_items i JOIN evidence e ON e.id = i.evidence_id JOIN evidence x ON x.id = ?2
+                  WHERE i.case_id = ?1 AND e.sha256 = x.sha256 AND e.device_id = x.device_id",
+            )?;
+            let rows = stmt.query_map(params![case_id, evidence_id], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        if same.contains(&evidence_id) {
+            return Ok(true);
+        }
+        if same.is_empty() {
+            return Ok(false);
+        }
+        let path = self.evidence_row(keys, evidence_id)?.record.path;
+        for id in same {
+            if self.evidence_row(keys, id)?.record.path == path {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Adds proof `remote_evidence` of the paired device `remote_device` to case `case_id` at the end (plan 5.15: an
