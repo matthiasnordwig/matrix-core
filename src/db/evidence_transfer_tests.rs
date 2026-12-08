@@ -1,7 +1,7 @@
 //! Tests for `evidence_transfer.rs`: carried rows are only sent or stamped ones of the collection (or all, also of a
 //! deleted collection); a received round is matched by its root, a received row by file and record, so carrying twice
 //! changes nothing; a received row keeps the stamping device, is never open, and its proof and sealed values read back
-//! under the new ids; restored case items keep local and remote proofs, each once.
+//! under the new ids.
 
 use std::collections::BTreeMap;
 
@@ -95,19 +95,4 @@ fn a_known_row_only_gets_a_document_it_lacked() {
     db.receive_evidence(&k, &ReceivedEvidence { row: &row, document_id: Some(doc), context_id: Some(ctx), why: "new", seen_at: 1 }).unwrap();
     let info = db.evidence_info(id).unwrap().unwrap();
     assert_eq!((info.document_id, info.context_id), (Some(doc), Some(ctx)));
-}
-
-#[test]
-fn restored_items_keep_local_and_remote_proofs_once() {
-    let (db, k) = (Database::open_in_memory().unwrap(), keys());
-    let case = db.create_evidence_case(&k, "u-1", "Case", 1).unwrap();
-    let row = attrappe::row(&mut Rng(8));
-    let (id, _) = db.receive_evidence(&k, &ReceivedEvidence { row: &row, document_id: None, context_id: None, why: "new", seen_at: 1 }).unwrap();
-    assert_eq!(db.restore_case_item(&k, case, Some(id), None, "{\"a\":1}", false).unwrap(), Some(0));
-    assert_eq!(db.restore_case_item(&k, case, None, Some(("dev-b", 42)), "{\"b\":2}", true).unwrap(), Some(1));
-    assert_eq!(db.restore_case_item(&k, case, None, Some(("dev-b", 42)), "{\"b\":2}", true).unwrap(), None);
-    assert_eq!(db.restore_case_item(&k, case, Some(id), None, "{}", false).unwrap(), None);
-    let items = db.case_items(&k, case).unwrap();
-    assert_eq!(items.len(), 2);
-    assert_eq!((items[1].remote_device.as_deref(), items[1].remote_evidence, items[1].shown.as_str(), items[1].hash_only), (Some("dev-b"), Some(42), "{\"b\":2}", true));
 }

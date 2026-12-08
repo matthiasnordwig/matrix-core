@@ -7,7 +7,8 @@
 //! Invariants: a received round is matched by its root (`UNIQUE (root)`), a received row by its file and record
 //! (`UNIQUE (sha256, meta_sha256)`), so carrying the same proofs twice changes nothing; `device_id` stays the one in
 //! the row's record (the device that stamped it); a received row is never `open` (it is in a round already, it must
-//! not be stamped again here). Sealed values are sealed again under this database's ids.
+//! not be stamped again here). Sealed values are sealed again under this database's ids. Items of restored cases go in
+//! through `add_case_item`/`add_remote_case_item` (`evidence_case_items.rs`).
 
 use std::collections::BTreeMap;
 
@@ -127,44 +128,6 @@ impl Database {
             .conn
             .query_row("SELECT id FROM evidence WHERE sha256 = ?1 AND meta_sha256 = ?2", params![sha256, meta_sha256], |r| r.get(0))
             .optional()?)
-    }
-
-    /// An item of a restored case at the end: a proof here (`evidence_id`) or one on another device
-    /// (`remote`: device id and its proof's number there). `None` when the case shows it already.
-    pub fn restore_case_item(
-        &self,
-        keys: &EvidenceKeys,
-        case_id: i64,
-        evidence_id: Option<i64>,
-        remote: Option<(&str, i64)>,
-        shown: &str,
-        hash_only: bool,
-    ) -> Result<Option<i64>> {
-        match (evidence_id, remote) {
-            (Some(id), _) => self.add_case_item(keys, case_id, id, shown, hash_only),
-            (None, Some((device, number))) => self.in_savepoint("restore_case_item", || {
-                let known: bool = self.conn.query_row(
-                    "SELECT EXISTS (SELECT 1 FROM evidence_case_items WHERE case_id = ?1 AND remote_device = ?2 AND remote_evidence = ?3)",
-                    params![case_id, device, number],
-                    |r| r.get(0),
-                )?;
-                if known {
-                    return Ok(None);
-                }
-                let position: i64 = self.conn.query_row(
-                    "SELECT COALESCE(MAX(position) + 1, 0) FROM evidence_case_items WHERE case_id = ?1",
-                    [case_id],
-                    |r| r.get(0),
-                )?;
-                self.conn.execute(
-                    "INSERT INTO evidence_case_items (case_id, remote_device, remote_evidence, shown_enc, hash_only, position)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![case_id, device, number, super::evidence_case_items::sealed(keys, case_id, position, shown), hash_only as i64, position],
-                )?;
-                Ok(Some(position))
-            }),
-            (None, None) => Ok(None),
-        }
     }
 
     /// The meta checksum of a row (`evidence.meta_sha256`), to name it in a backup.
