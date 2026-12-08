@@ -2,7 +2,7 @@
 //! table and adds the five; a proof outlives its document and collection (never a cascade from elsewhere); what is
 //! stored reads back exactly (property, also the leaves), sealed values open only in their own row and column and with
 //! their key version; one open version per file; a round marks its rows sent, `complete` stamped; the 48-h second
-//! round picks only rows whose one round still waits; a file read again (`replace_document_by`) keeps its proofs; deleting a proof is refused while a case shows it; case items keep
+//! round picks only rows whose one round still waits; a file read again (`replace_document_by`) keeps its proofs, and only rows of its content now stand for it (property over changes, A → B → A, the same content elsewhere); deleting a proof is refused while a case shows it; case items keep
 //! their order and open only in place, versions follow the chain both ways; the ledger's
 //! refunded transactions only grow.
 
@@ -432,4 +432,68 @@ fn a_third_version_replaces_the_open_second_one_the_sent_first_points_to() {
     let third = db.add_evidence(&k, &new(&mut rng, Some(doc), Some(ctx))).unwrap().unwrap();
     assert!(db.evidence_info(second).unwrap().is_none());
     assert_eq!(db.evidence_info(first).unwrap().unwrap().superseded_by, Some(third));
+}
+
+/// Content `c` as the file hash in a record and as the hex the places carry.
+fn content(c: u8) -> ([u8; 32], String) {
+    ([c; 32], format!("{c:02x}").repeat(32))
+}
+
+fn place(db: &Database, doc: i64, ctx: i64, path: &str, c: u8, pending: bool) {
+    let f = SourceFile { document_id: doc, context_id: ctx, path: path.into(), byte_size: 3, mtime_ns: 1, sha256: content(c).1, missing_since: None };
+    db.record_source_file(&f, pending).unwrap();
+}
+
+/// Marks every candidate as the background does (`enqueue`): one row per content without a proof.
+fn mark(db: &Database, k: &EvidenceKeys, rng: &mut Rng) {
+    for c in db.evidence_candidates(100).unwrap() {
+        let mut e = new(rng, c.document_id, Some(c.context_id));
+        e.row.record.sha256 = content(u8::from_str_radix(&c.sha256[..2], 16).unwrap()).0;
+        db.add_evidence(k, &e).unwrap();
+    }
+}
+
+proptest! {
+    #![proptest_config(crate::props::config())]
+
+    /// Fable on AP8: a file read again took its old proofs along, and status and case showed the proof of the old
+    /// content as that of the file now — for good when the new content already had a row (the same file in another
+    /// collection, or a change back A → B → A). Over any order of changes, stamps and a copy elsewhere: the rows of
+    /// the current content are exactly those with its hash, own first; an older content is never among them.
+    #[test]
+    fn only_rows_of_the_content_now_stand_for_a_file(
+        changes in prop::collection::vec((0u8..3, any::<bool>()), 1..7),
+        elsewhere in prop::option::of(0u8..3),
+        seed: u64,
+    ) {
+        let db = Database::open_in_memory().unwrap();
+        let k = keys();
+        let mut rng = Rng(seed);
+        let c1 = context(&db, "c1");
+        if let Some(c) = elsewhere {
+            let c2 = context(&db, "c2");
+            let other = document(&db, c2, "copy.txt");
+            place(&db, other, c2, "/b/copy.txt", c, false);
+            mark(&db, &k, &mut rng);
+        }
+        let mut doc: Option<i64> = None;
+        for (c, stamp) in changes {
+            let fresh = document(&db, c1, "a.txt");
+            place(&db, fresh, c1, "/a/a.txt", c, doc.is_some());
+            if let Some(old) = doc {
+                db.replace_document_by(old, fresh).unwrap();
+            }
+            doc = Some(fresh);
+            mark(&db, &k, &mut rng);
+            if stamp {
+                db.conn.execute("UPDATE evidence SET state = 'stamped' WHERE state = 'open'", []).unwrap();
+            }
+            let now = db.evidence_of_current(fresh).unwrap();
+            let sha = content(c).1;
+            prop_assert!(!now.is_empty(), "the content now has a row (marked or known)");
+            prop_assert!(now.iter().all(|r| r.sha256 == sha), "only the content now: {:?}", now);
+            let own = now.iter().take_while(|r| r.document_id == Some(fresh)).count();
+            prop_assert!(now[own..].iter().all(|r| r.document_id != Some(fresh)), "own rows first");
+        }
+    }
 }
