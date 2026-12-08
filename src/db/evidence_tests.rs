@@ -138,7 +138,7 @@ fn rounds_move_rows_from_open_to_stamped() {
     assert_eq!(db.open_evidence(10).unwrap(), ids);
     let r = db.record_round(&k, &round(2, ids[..2].iter().map(|i| (*i, vec![0x08, 0x08])).collect(), 100)).unwrap();
     assert_eq!(db.open_evidence(10).unwrap(), vec![ids[2]]);
-    assert_eq!(db.evidence_counts().unwrap(), EvidenceCounts { open: 1, sent: 2, stamped: 0, rounds_waiting: 1 });
+    assert_eq!(db.evidence_counts().unwrap(), EvidenceCounts { open: 1, sent: 2, stamped: 0, rounds_waiting: 1, oldest_waiting_at: Some(100), rounds_failed: 0 });
     let mut s = db.stamp_round(&k, r).unwrap();
     assert_eq!(db.round_by_root(&[2; 32]).unwrap(), Some(r));
     s.state = "complete".into();
@@ -150,6 +150,7 @@ fn rounds_move_rows_from_open_to_stamped() {
     db.update_round(&k, &s).unwrap();
     assert_eq!(db.stamp_round(&k, r).unwrap(), s);
     assert_eq!(db.stamped_evidence().unwrap(), ids[..2].to_vec());
+    assert_eq!(db.evidence_counts().unwrap().oldest_waiting_at, None, "nothing waits any more");
     assert_eq!(db.proofs_of(&k, ids[0]).unwrap()[0].1, vec![0x08, 0x08]);
     assert_eq!(db.round_infos_of(ids[1]).unwrap()[0].blocks, s.blocks, "two calendars, each in its own block");
     // followers that arrive later fill the block in; a write without them keeps them
@@ -292,4 +293,19 @@ proptest! {
             prop_assert_eq!(back.root().unwrap(), e.row.root().unwrap());
         }
     }
+}
+
+#[test]
+fn counts_name_the_oldest_waiting_round_and_the_failed_ones() {
+    let db = Database::open_in_memory().unwrap();
+    let k = keys();
+    let mut rng = Rng(9);
+    let ids: Vec<i64> = (0..3).map(|_| db.add_evidence(&k, &new(&mut rng, None, None)).unwrap().unwrap()).collect();
+    let rounds: Vec<i64> =
+        ids.iter().zip([300, 100, 200]).map(|(i, at)| db.record_round(&k, &round(*i as u8, vec![(*i, vec![])], at)).unwrap()).collect();
+    let mut gave_up = db.stamp_round(&k, rounds[1]).unwrap();
+    gave_up.state = "failed".into();
+    db.update_round(&k, &gave_up).unwrap();
+    let c = db.evidence_counts().unwrap();
+    assert_eq!((c.rounds_waiting, c.oldest_waiting_at, c.rounds_failed), (2, Some(200), 1), "the failed round no longer waits");
 }

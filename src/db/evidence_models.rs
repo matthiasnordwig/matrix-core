@@ -111,6 +111,10 @@ pub struct EvidenceCounts {
     pub stamped: i64,
     /// Rounds still waiting for a calendar or the following blocks.
     pub rounds_waiting: i64,
+    /// When the oldest of them was sent (unix seconds): how long our own rounds take to confirm (release check R9).
+    pub oldest_waiting_at: Option<i64>,
+    /// Rounds given up (no calendar confirmed within 14 days); their rows went back to open.
+    pub rounds_failed: i64,
 }
 
 /// The paid fields of a case (`evidence_cases`), the purchase ledger's row.

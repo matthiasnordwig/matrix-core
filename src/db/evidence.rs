@@ -146,10 +146,13 @@ impl Database {
                 _ => c.stamped = n,
             }
         }
-        c.rounds_waiting = self.conn.query_row(
-            "SELECT COUNT(*) FROM stamp_rounds WHERE state IN ('pending', 'confirming')",
+        (c.rounds_waiting, c.oldest_waiting_at, c.rounds_failed) = self.conn.query_row(
+            "SELECT COUNT(*) FILTER (WHERE state IN ('pending', 'confirming')),
+                    MIN(sent_at) FILTER (WHERE state IN ('pending', 'confirming')),
+                    COUNT(*) FILTER (WHERE state = 'failed')
+             FROM stamp_rounds",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
         Ok(c)
     }
