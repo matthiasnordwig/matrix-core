@@ -85,6 +85,24 @@ fn proofs_outlive_document_and_collection() {
     assert_eq!(db.proofs_of(&k, id).unwrap().len(), 1);
 }
 
+/// A row dropped while the round asked the calendars (its collection unticked, `drop_open_evidence_of`): the round
+/// is recorded for the other rows all the same, not thrown away on the missing row.
+#[test]
+fn a_round_skips_a_row_dropped_while_the_calendars_answered() {
+    let db = Database::open_in_memory().unwrap();
+    let k = keys();
+    let ctx = context(&db, "c");
+    let (gone, kept) = (document(&db, ctx, "a.txt"), document(&db, ctx, "b.txt"));
+    let mut rng = Rng(21);
+    let gone_row = db.add_evidence(&k, &new(&mut rng, Some(gone), Some(ctx))).unwrap().unwrap();
+    let kept_row = db.add_evidence(&k, &new(&mut rng, Some(kept), Some(ctx))).unwrap().unwrap();
+    assert_eq!(db.drop_open_evidence_of(&[ctx], &[kept]).unwrap(), 1);
+    db.record_round(&k, &round(3, vec![(gone_row, vec![0x08]), (kept_row, vec![0x08])], 10)).unwrap();
+    assert!(db.evidence_info(gone_row).unwrap().is_none());
+    assert_eq!(db.evidence_info(kept_row).unwrap().unwrap().state, "sent");
+    assert_eq!(db.proofs_of(&k, kept_row).unwrap().len(), 1);
+}
+
 #[test]
 fn sealed_values_open_only_in_place_and_with_their_version() {
     let db = Database::open_in_memory().unwrap();
@@ -290,7 +308,7 @@ fn candidates_are_files_with_a_hash_and_no_proof() {
         db.record_hashed_file(&HashedFile { context_id: ctx, root_id: None, path: p.into(), byte_size: 3, mtime_ns: 1, sha256: h.into(), missing_since: None })
             .unwrap();
     }
-    let c = db.evidence_candidates(10).unwrap();
+    let c = db.evidence_candidates(10, &[], &[]).unwrap();
     assert_eq!(c.iter().map(|c| c.path.as_str()).collect::<Vec<_>>(), vec!["/a/x.bin", "/a/y.bin", "/a/z.bin"]);
     assert_eq!(db.documents_without_place_or_evidence(10).unwrap(), vec![(doc, ctx)]);
     let mut e = new(&mut Rng(7), Some(doc), Some(ctx));
@@ -298,20 +316,71 @@ fn candidates_are_files_with_a_hash_and_no_proof() {
     db.add_evidence(&k, &e).unwrap();
     db.conn.execute("UPDATE evidence SET sha256 = 'aa'", []).unwrap();
     // content with a proof is no candidate at a place without reader
-    assert_eq!(db.evidence_candidates(10).unwrap().iter().map(|c| c.path.as_str()).collect::<Vec<_>>(), vec!["/a/y.bin"]);
+    assert_eq!(db.evidence_candidates(10, &[], &[]).unwrap().iter().map(|c| c.path.as_str()).collect::<Vec<_>>(), vec!["/a/y.bin"]);
     assert!(db.documents_without_place_or_evidence(10).unwrap().is_empty());
     // a document whose bytes were stamped elsewhere gets its own row (its case shows its own path); once it has one,
     // it is no candidate any more
     let other = document(&db, context(&db, "c2"), "copy.txt");
     place(&db, other, db.document(other).unwrap().unwrap().context_id, "/b/copy.txt", 0xaa, false);
     db.conn.execute("UPDATE source_files SET sha256 = 'aa' WHERE document_id = ?1", [other]).unwrap();
-    let c = db.evidence_candidates(10).unwrap();
+    let c = db.evidence_candidates(10, &[], &[]).unwrap();
     assert_eq!(c.iter().map(|c| (c.path.as_str(), c.document_id)).collect::<Vec<_>>(), vec![("/b/copy.txt", Some(other)), ("/a/y.bin", None)]);
     let mut e = new(&mut Rng(8), Some(other), Some(db.document(other).unwrap().unwrap().context_id));
     e.row.record.sha256 = [0xaa; 32];
     db.add_evidence(&k, &e).unwrap();
     db.conn.execute("UPDATE evidence SET sha256 = 'aa'", []).unwrap();
-    assert_eq!(db.evidence_candidates(10).unwrap().iter().map(|c| c.path.as_str()).collect::<Vec<_>>(), vec!["/a/y.bin"]);
+    assert_eq!(db.evidence_candidates(10, &[], &[]).unwrap().iter().map(|c| c.path.as_str()).collect::<Vec<_>>(), vec!["/a/y.bin"]);
+}
+
+/// A collection whose files are not stamped by themselves gives no candidates (files without reader neither), except
+/// a document asked for by itself; the other collections are untouched.
+#[test]
+fn candidates_leave_out_skipped_collections_but_take_asked_documents() {
+    let db = Database::open_in_memory().unwrap();
+    let (a, b) = (context(&db, "a"), context(&db, "b"));
+    let (da, da2, db_) = (document(&db, a, "a.txt"), document(&db, a, "a2.txt"), document(&db, b, "b.txt"));
+    place(&db, da, a, "/a/a.txt", 1, false);
+    place(&db, da2, a, "/a/a2.txt", 2, false);
+    place(&db, db_, b, "/b/b.txt", 3, false);
+    db.record_hashed_file(&HashedFile { context_id: a, root_id: None, path: "/a/x.bin".into(), byte_size: 3, mtime_ns: 1, sha256: "ee".into(), missing_since: None })
+        .unwrap();
+    let docs = |skip: &[i64], take: &[i64]| db.evidence_candidates(10, skip, take).unwrap().into_iter().map(|c| c.document_id).collect::<Vec<_>>();
+    assert_eq!(docs(&[], &[]), vec![Some(da), Some(da2), Some(db_), None]);
+    assert_eq!(docs(&[a], &[]), vec![Some(db_)]);
+    assert_eq!(docs(&[a], &[da2]), vec![Some(da2), Some(db_)]);
+    assert_eq!(docs(&[a, b], &[da, db_]), vec![Some(da), Some(db_)]);
+}
+
+/// Open rows of collections taken off stamping are dropped (their files become candidates again once asked for), but
+/// not a row a case shows, one also linked to a document of another collection, one of a document asked for, nor a
+/// row that already went out.
+#[test]
+fn open_rows_of_collections_off_stamping_are_dropped_unless_still_needed() {
+    let db = Database::open_in_memory().unwrap();
+    let k = keys();
+    let (a, b) = (context(&db, "a"), context(&db, "b"));
+    let docs: Vec<i64> = (0..4).map(|i| document(&db, a, &format!("a{i}.txt"))).collect();
+    let other = document(&db, b, "b.txt");
+    for (i, d) in docs.iter().enumerate() {
+        place(&db, *d, a, &format!("/a/{i}.txt"), i as u8 + 1, false);
+    }
+    place(&db, other, b, "/b/b.txt", 9, false);
+    mark(&db, &k, &mut Rng(11));
+    let row = |d: i64| db.evidence_of_document(d).unwrap()[0].id;
+    // docs[1]: also in collection b (linked); docs[2]: shown by a case; docs[3]: sent already
+    db.conn.execute("INSERT INTO evidence_documents (evidence_id, document_id) VALUES (?1, ?2)", [row(docs[1]), other]).unwrap();
+    let case = db.create_evidence_case(&k, "u1", "c", 0).unwrap();
+    db.add_case_item(&k, case, row(docs[2]), "{}", false).unwrap();
+    db.conn.execute("UPDATE evidence SET state = 'sent' WHERE id = ?1", [row(docs[3])]).unwrap();
+    let kept_row = row(docs[0]);
+    assert_eq!(db.drop_open_evidence_of(&[a], &[docs[0]]).unwrap(), 0, "asked for: kept");
+    assert_eq!(db.drop_open_evidence_of(&[a], &[]).unwrap(), 1);
+    assert!(db.evidence_of_document(docs[0]).unwrap().is_empty() && db.evidence_info(kept_row).unwrap().is_none());
+    for d in &docs[1..] {
+        assert!(!db.evidence_of_document(*d).unwrap().is_empty(), "document {d} keeps its row");
+    }
+    assert_eq!(db.evidence_candidates(10, &[a], &[]).unwrap().len(), 0, "dropped, it waits for being asked");
+    assert_eq!(db.evidence_candidates(10, &[], &[]).unwrap().iter().map(|c| c.document_id).collect::<Vec<_>>(), vec![Some(docs[0])]);
 }
 
 proptest! {
@@ -465,7 +534,7 @@ fn place(db: &Database, doc: i64, ctx: i64, path: &str, c: u8, pending: bool) {
 
 /// Marks every candidate as the background does (`enqueue`): one row per content without a proof.
 fn mark(db: &Database, k: &EvidenceKeys, rng: &mut Rng) {
-    for c in db.evidence_candidates(100).unwrap() {
+    for c in db.evidence_candidates(100, &[], &[]).unwrap() {
         let mut e = new(rng, c.document_id, Some(c.context_id));
         e.row.record.sha256 = content(u8::from_str_radix(&c.sha256[..2], 16).unwrap()).0;
         db.add_evidence(k, &e).unwrap();

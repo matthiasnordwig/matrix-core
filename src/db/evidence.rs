@@ -326,8 +326,9 @@ impl Database {
     /// whose document links no row of that content, and hashed files without reader whose content has no row at all.
     /// A document never takes the row of a copy elsewhere (other path, device or place): a case and its report show
     /// the path, device and place of the document's own row (Fable on AP8); the same file in another collection
-    /// shares its row (`enqueue` links it, [`Self::evidence_same_file`]).
-    pub fn evidence_candidates(&self, limit: i64) -> Result<Vec<EvidenceCandidate>> {
+    /// shares its row (`enqueue` links it, [`Self::evidence_same_file`]). Files of the collections `skip` (their files
+    /// are not stamped by themselves) are left out, except the documents in `take` (asked for one by one).
+    pub fn evidence_candidates(&self, limit: i64, skip: &[i64], take: &[i64]) -> Result<Vec<EvidenceCandidate>> {
         let mut stmt = self.conn.prepare(
             "SELECT document_id, context_id, root_id, path, sha256, byte_size FROM (
                  SELECT s.document_id, s.context_id, s.root_id, s.path, s.sha256, s.byte_size, 0 AS k, s.id AS o FROM source_files s
@@ -338,10 +339,12 @@ impl Database {
              WHERE NOT CASE WHEN c.document_id IS NULL THEN EXISTS (SELECT 1 FROM evidence e WHERE e.sha256 = c.sha256)
                    ELSE EXISTS (SELECT 1 FROM evidence_documents l JOIN evidence e ON e.id = l.evidence_id
                                 WHERE l.document_id = c.document_id AND e.sha256 = c.sha256) END
+               AND (c.context_id NOT IN (SELECT value FROM json_each(?2)) OR c.document_id IN (SELECT value FROM json_each(?3)))
              ORDER BY k, o LIMIT ?1",
         )?;
+        let json = |v: &[i64]| serde_json::to_string(v).unwrap_or_else(|_| "[]".into());
         let rows = stmt
-            .query_map([limit], |r| {
+            .query_map(params![limit, json(skip), json(take)], |r| {
                 Ok(EvidenceCandidate {
                     document_id: r.get(0)?,
                     context_id: r.get(1)?,
@@ -353,6 +356,33 @@ impl Database {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// Open rows of the collections `contexts` (taken off stamping) dropped, so nothing of them goes out with the next
+    /// round; their files become candidates again once asked for or the collection is stamped again. Kept: a row a case
+    /// shows, one also linked to a document of another collection or to one of the documents `keep` (asked for), and
+    /// every row already sent. How many went.
+    pub fn drop_open_evidence_of(&self, contexts: &[i64], keep: &[i64]) -> Result<usize> {
+        let json = |v: &[i64]| serde_json::to_string(v).unwrap_or_else(|_| "[]".into());
+        let ids: Vec<i64> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT e.id FROM evidence e WHERE e.state = 'open'
+                   AND NOT EXISTS (SELECT 1 FROM evidence_case_items i WHERE i.evidence_id = e.id)
+                   AND NOT EXISTS (SELECT 1 FROM evidence_documents l JOIN documents d ON d.id = l.document_id
+                                   WHERE l.evidence_id = e.id AND (d.context_id NOT IN (SELECT value FROM json_each(?1))
+                                                                   OR d.id IN (SELECT value FROM json_each(?2))))
+                   AND (EXISTS (SELECT 1 FROM evidence_documents l WHERE l.evidence_id = e.id)
+                        OR e.context_id IN (SELECT value FROM json_each(?1)))",
+            )?;
+            let rows = stmt.query_map(params![json(contexts), json(keep)], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        for id in &ids {
+            self.conn.execute("DELETE FROM evidence_documents WHERE evidence_id = ?1", [id])?;
+            self.conn.execute("UPDATE evidence SET superseded_by = NULL WHERE superseded_by = ?1", [id])?;
+            self.conn.execute("DELETE FROM evidence WHERE id = ?1", [id])?;
+        }
+        Ok(ids.len())
     }
 
     /// Documents without any place (added by an older program) and without a proof: `(document, collection)`. Their
