@@ -226,6 +226,13 @@ impl Database {
         Ok(n > 0)
     }
 
+    /// Gives the lease back at the end of a pass (only `holder`'s): another program, or this one restarted, may work at
+    /// once instead of waiting until it expires; only a program that died mid-pass leaves it to run out.
+    pub fn release_evidence_lease(&self, holder: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM evidence_lease WHERE id = 1 AND holder = ?1", [holder])?;
+        Ok(())
+    }
+
     /// Whether a round with this root exists (a received round is matched by its root, plan 5.16).
     pub fn round_by_root(&self, root: &[u8; 32]) -> Result<Option<i64>> {
         Ok(self.conn.query_row("SELECT id FROM stamp_rounds WHERE root = ?1", [root.as_slice()], |r| r.get(0)).optional()?)

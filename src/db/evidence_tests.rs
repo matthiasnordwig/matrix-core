@@ -209,6 +209,10 @@ fn one_program_holds_the_lease() {
     assert!(db.try_evidence_lease("a", 30_000, 60_000).unwrap(), "renewed by its holder");
     assert!(!db.try_evidence_lease("b", 89_999, 60_000).unwrap());
     assert!(db.try_evidence_lease("b", 90_001, 60_000).unwrap(), "expired: b takes it");
+    db.release_evidence_lease("a").unwrap();
+    assert!(!db.try_evidence_lease("a", 90_002, 60_000).unwrap(), "only its holder gives it back");
+    db.release_evidence_lease("b").unwrap();
+    assert!(db.try_evidence_lease("a", 90_003, 60_000).unwrap(), "given back: taken at once");
 }
 
 #[test]
