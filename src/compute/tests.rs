@@ -327,7 +327,7 @@ proptest::proptest! {
     #[test]
     fn passage_choice_only_takes_lengths_won_from_the_top(
         cap in 1usize..20_000,
-        runs in proptest::collection::vec((0u32..3, 0usize..8, proptest::option::of(1.0f64..5_000.0), proptest::option::of(0.98f32..1.0), 1.0f64..5_000.0), 0..24),
+        runs in proptest::collection::vec((0u32..3, 0usize..8, proptest::option::of(1.0f64..5_000.0), proptest::option::of(0.99998f32..1.0), 1.0f64..5_000.0), 0..24),
     ) {
         let lengths = ladder(cap);
         proptest::prop_assert_eq!(lengths[0], cap.max(1));
@@ -341,18 +341,18 @@ proptest::proptest! {
             tries.push(LengthTry { tokens, cpu_ms, graphics: GraphicsTry { adapter, ms, cosine } });
         }
         let of = |a: u32| tries.iter().filter(move |t| t.graphics.adapter == a);
-        let deviates = |a: u32| of(a).any(|t| t.graphics.cosine.is_some_and(|c| c < MIN_COSINE));
+        let deviates = |a: u32| of(a).any(|t| t.graphics.cosine.is_some_and(|c| c < SAME_VECTORS));
         let (choice, _) = pick_by_length(&tries);
         match choice {
             Some((a, from)) => {
                 proptest::prop_assert!(!deviates(a));
                 proptest::prop_assert!(of(a).any(|t| t.tokens == from));
-                proptest::prop_assert!(of(a).filter(|t| t.tokens >= from).all(|t| wins(t.cpu_ms, &t.graphics).0));
+                proptest::prop_assert!(of(a).filter(|t| t.tokens >= from).all(|t| wins(t.cpu_ms, &t.graphics, SAME_VECTORS).0));
             }
             None => {
                 for a in 0..3 {
                     let top = of(a).max_by_key(|t| t.tokens);
-                    proptest::prop_assert!(deviates(a) || top.is_none_or(|t| !wins(t.cpu_ms, &t.graphics).0));
+                    proptest::prop_assert!(deviates(a) || top.is_none_or(|t| !wins(t.cpu_ms, &t.graphics, SAME_VECTORS).0));
                 }
             }
         }

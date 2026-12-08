@@ -147,9 +147,12 @@ impl OrtEmbedder {
         Ok(encoding.get_ids().len())
     }
 
-    /// Longest input in tokens (`input_token_limit` of this device); longer texts are cut.
+    /// Longest input in tokens (`input_token_limit` of this device); longer texts are cut. Without a
+    /// cap on the tokenizer (every load sets one) the same rule again, never unbounded.
     pub(crate) fn token_limit(&self) -> usize {
-        self.tokenizer.get_truncation().map_or(usize::MAX, |t| t.max_length)
+        self.tokenizer
+            .get_truncation()
+            .map_or_else(|| input_token_limit(crate::device_memory::device_memory_bytes()), |t| t.max_length)
     }
 
     fn load_with(model: &EmbeddingModel, unit: crate::compute::Unit, adapter: Option<u32>, pad_to: Option<usize>) -> Result<Self> {

@@ -220,11 +220,17 @@ pub fn graphics_limits(cpu_ms: f64) -> (f64, f64) {
     (CLEARLY_SLOWER * cpu_ms, cpu_ms / MIN_SPEEDUP)
 }
 
+/// Smallest cosine for which two ways of the search model count as giving the same vectors: a
+/// graphics unit against the CPU for passages ([`pick_by_length`]) and two paired devices (services
+/// `peer/sameness.rs`), one bound for both, so a passage from the card is as close to the CPU's
+/// vector as a paired device's must be.
+pub const SAME_VECTORS: f32 = 0.99999;
+
 /// Whether one graphics try beats the CPU (`cpu_ms`) as [`judge`] asks it — at least
-/// [`MIN_SPEEDUP`], same results (cosine ≥ [`MIN_COSINE`]); a try stopped at its time limit (not
+/// [`MIN_SPEEDUP`], same results (cosine ≥ `min_cosine`); a try stopped at its time limit (not
 /// compared) never wins — and the reason (for the log).
-pub fn wins(cpu_ms: f64, t: &GraphicsTry) -> (bool, String) {
-    let agree = t.cosine.is_none_or(|c| c >= MIN_COSINE);
+pub fn wins(cpu_ms: f64, t: &GraphicsTry, min_cosine: f32) -> (bool, String) {
+    let agree = t.cosine.is_none_or(|c| c >= min_cosine);
     let probe = Probe { gpu: t.ms.map(|ms| Timing { ms }), cpu: Some(Timing { ms: cpu_ms }), agree };
     let (unit, why) = judge(&probe);
     let compared = t.cosine.map_or("stopped at its time limit".to_string(), |c| format!("cosine {c:.6}"));
@@ -232,13 +238,13 @@ pub fn wins(cpu_ms: f64, t: &GraphicsTry) -> (bool, String) {
 }
 
 /// The adapter to keep for the image encoder after measuring it against the CPU (`cpu_ms`):
-/// each try is judged by [`wins`]; of those that pass, the fastest; none = the CPU.
+/// each try is judged by [`wins`] (cosine ≥ [`MIN_COSINE`]); of those that pass, the fastest; none = the CPU.
 /// The reason names every try (for the log).
 pub fn pick_graphics(cpu_ms: f64, tries: &[GraphicsTry]) -> (Option<u32>, String) {
     let mut best: Option<GraphicsTry> = None;
     let mut parts = Vec::new();
     for t in tries {
-        let (won, why) = wins(cpu_ms, t);
+        let (won, why) = wins(cpu_ms, t, MIN_COSINE);
         parts.push(format!("adapter {}: {why}", t.adapter));
         if won && best.is_none_or(|b| t.ms < b.ms) {
             best = Some(*t);
@@ -279,7 +285,8 @@ pub struct LengthTry {
 /// them, after measuring at several lengths ([`ladder`]); `None` = every passage on the CPU.
 /// Per adapter, from the longest length down, the lengths it [`wins`] at without a gap: the
 /// shortest of them is where it starts (shorter inputs stay on the CPU; the graphics unit's fixed
-/// cost per call weighs more there). An adapter with other vectors at any length is out. Of the
+/// cost per call weighs more there); vectors must agree to [`SAME_VECTORS`]. An adapter with other
+/// vectors at any length is out; a failed run (load or run) counts as not winning. Of the
 /// rest, the one that saves the most time over the measured lengths it would take; equal → the
 /// lower start. The reason names every try (for the log).
 pub fn pick_by_length(tries: &[LengthTry]) -> (Option<(u32, usize)>, String) {
@@ -294,12 +301,12 @@ pub fn pick_by_length(tries: &[LengthTry]) -> (Option<(u32, usize)>, String) {
     for a in adapters {
         let mut runs: Vec<&LengthTry> = tries.iter().filter(|t| t.graphics.adapter == a).collect();
         runs.sort_by(|x, y| y.tokens.cmp(&x.tokens));
-        let lengths: Vec<String> = runs.iter().map(|r| format!("{} tokens: {}", r.tokens, wins(r.cpu_ms, &r.graphics).1)).collect();
-        let deviates = runs.iter().find(|r| r.graphics.cosine.is_some_and(|c| c < MIN_COSINE));
+        let lengths: Vec<String> = runs.iter().map(|r| format!("{} tokens: {}", r.tokens, wins(r.cpu_ms, &r.graphics, SAME_VECTORS).1)).collect();
+        let deviates = runs.iter().find(|r| r.graphics.cosine.is_some_and(|c| c < SAME_VECTORS));
         let verdict = if let Some(r) = deviates {
             format!("other vectors at {} tokens", r.tokens)
         } else {
-            let taken: Vec<&&LengthTry> = runs.iter().take_while(|r| wins(r.cpu_ms, &r.graphics).0).collect();
+            let taken: Vec<&&LengthTry> = runs.iter().take_while(|r| wins(r.cpu_ms, &r.graphics, SAME_VECTORS).0).collect();
             match taken.last() {
                 None => "not faster at the longest length".to_string(),
                 Some(from) => {

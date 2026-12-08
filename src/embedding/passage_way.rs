@@ -6,20 +6,23 @@
 //! - **Measured, not assumed** ([`Start::Measure`], only with DirectML adapters: Windows): the
 //!   first passage of a load measures CPU and every adapter at the lengths of `compute::ladder`
 //!   (from the device's longest input halved down), longest first, on inputs made from that
-//!   passage's own tokens ([`walk`]). Each side first runs once, untimed, at one token less than
-//!   the shortest length: DirectML fuses its graph for that one shape only, so the timed runs get
-//!   what every further passage of another length gets; that first graphics run may take
-//!   `compute::CLEARLY_SLOWER` CPU times of the longest input. The CPU's run at the longest input
-//!   is most of the cost (EmbeddingGemma 2 at 8 192 tokens: about a minute on an M4 Pro under
-//!   load), once per device, driver, model and program version. An adapter
-//!   is measured down until the first length it does not win at; when none is left, the CPU stops
-//!   too. `compute::pick_by_length` keeps the adapter and the length from which it takes passages
-//!   (vectors as the CPU's, cosine ≥ `compute::MIN_COSINE`); shorter passages stay on the CPU.
-//!   Each graphics run has a time limit from the CPU's time for the same input
-//!   (`compute::graphics_limits`, `graphics_way::run_within`). Measured inside the embedding run,
-//!   under this embedder's own lock; a question waits at most for one CPU call, as during any
-//!   embedding run. Only a clean measurement (no load or run error) is kept by the caller
-//!   (services `compute_choice.rs`); a CPU error while measuring leaves this load on the CPU, unkept.
+//!   passage's own tokens ([`walk`]). The adapters load first; if none does, nothing else runs.
+//!   Each side then runs once, untimed, at one token less than the shortest length: DirectML
+//!   fuses its graph for that one shape only, so the timed runs get what every further passage
+//!   of another length gets; that first graphics run may take `compute::CLEARLY_SLOWER` CPU times
+//!   of the longest input. The CPU's run at the longest input is most of the cost (EmbeddingGemma
+//!   2 at 8 192 tokens: about a minute on an M4 Pro under load), once per device, driver, model
+//!   and program version. An adapter is measured down until the first length it does not win at;
+//!   when none is left, the CPU stops too. `compute::pick_by_length` keeps the adapter and the
+//!   length from which it takes passages (cosine to the CPU ≥ `compute::SAME_VECTORS`, the bound
+//!   paired devices must meet too); shorter passages stay on the CPU. Each graphics run has a time
+//!   limit from the CPU's time for the same input (`compute::graphics_limits`,
+//!   `graphics_way::run_within`). An adapter that fails to load or run counts as not winning, and
+//!   the result is kept (services `compute_choice.rs`), so a card too small for the longest input
+//!   is not measured again at every load; only a CPU error while measuring leaves this load on the
+//!   CPU unkept. The CPU side runs in a session of its own (loaded for the measurement, dropped
+//!   after it with the memory of the longest input): questions keep the shared session; passages
+//!   wait on this embedder's lock.
 //! - **A failure holds only until the next load**, as for the image encoder (`vision_way.rs`): a
 //!   failed graphics run gives that passage to the CPU, `compute::FAILURES_TO_KEEP_CPU` in a row
 //!   leave this load on the CPU; a graphics session that does not load leaves it on the CPU.
@@ -31,7 +34,7 @@ use std::time::{Duration, Instant};
 use super::graphics_way::{run_within, Events, Start, WayEvent};
 use super::onnx::OrtEmbedder;
 use crate::compute::dxgi::DxgiAdapter;
-use crate::compute::{after_failure, graphics_limits, ladder, pick_by_length, wins, GraphicsTry, LengthTry};
+use crate::compute::{after_failure, graphics_limits, ladder, pick_by_length, wins, GraphicsTry, LengthTry, SAME_VECTORS};
 use crate::db::embeddings::cosine;
 use crate::db::models::EmbeddingModel;
 use crate::{CoreError, Result};
@@ -59,11 +62,11 @@ pub struct PassageEmbedder {
 }
 
 /// What a measurement found: the adapter with its start length and loaded session (`None`: the
-/// CPU), the reason (log), and whether no load or run failed (only then is it kept).
+/// CPU) and the reason (log). Kept by the caller: an adapter that failed to load or run counts as
+/// not winning, so a card too small for the longest input is not measured again at every load.
 pub(crate) struct Walked<G> {
     pub chosen: Option<(u32, usize, G)>,
     pub reason: String,
-    pub clean: bool,
 }
 
 /// The measurement over `lengths` (longest first) for `adapters` (index, name). `cpu(n)`: the
@@ -79,33 +82,29 @@ pub(crate) fn walk<G>(
     let (Some(&top), Some(&bottom)) = (lengths.first(), lengths.last()) else {
         return Err(CoreError::Embedding("no length to measure".into()));
     };
-    if adapters.is_empty() {
-        return Ok(Walked { chosen: None, reason: "no graphics adapter to try".into(), clean: true });
+    let mut notes = Vec::new();
+    let mut loaded: Vec<(u32, String, G)> = Vec::new();
+    for (a, name) in adapters {
+        match load(*a) {
+            Ok(g) => loaded.push((*a, name.clone(), g)),
+            Err(e) => notes.push(format!("adapter {a} ({name}): load failed: {e}")),
+        }
+    }
+    if loaded.is_empty() {
+        // Nothing to compare with: the CPU does not run.
+        let none = if notes.is_empty() { "no graphics adapter to try".to_string() } else { notes.join("; ") };
+        return Ok(Walked { chosen: None, reason: none });
     }
     let warm = bottom.saturating_sub(1).max(1);
     cpu(warm)?;
     let (cpu_top, reference_top) = cpu(top)?;
     let (first_limit, _) = graphics_limits(cpu_top);
-    let mut notes = Vec::new();
-    let mut clean = true;
     let mut walking: Vec<(u32, G)> = Vec::new();
-    for (a, name) in adapters {
-        let what = format!("adapter {a} ({name})");
-        let g = match load(*a) {
-            Ok(g) => g,
-            Err(e) => {
-                notes.push(format!("{what}: load failed: {e}"));
-                clean = false;
-                continue;
-            }
-        };
+    for (a, name, g) in loaded {
         match graphics(&g, warm, first_limit) {
-            Ok(Some(_)) => walking.push((*a, g)),
-            Ok(None) => notes.push(format!("{what}: first run over {first_limit:.0} ms, stopped")),
-            Err(e) => {
-                notes.push(format!("{what}: run failed: {e}"));
-                clean = false;
-            }
+            Ok(Some(_)) => walking.push((a, g)),
+            Ok(None) => notes.push(format!("adapter {a} ({name}): first run over {first_limit:.0} ms, stopped")),
+            Err(e) => notes.push(format!("adapter {a} ({name}): run failed: {e}")),
         }
     }
     let mut stopped: Vec<(u32, G)> = Vec::new();
@@ -122,12 +121,11 @@ pub(crate) fn walk<G>(
                 Ok(None) => GraphicsTry { adapter: a, ms: Some(limit), cosine: None },
                 Err(e) => {
                     notes.push(format!("adapter {a}: run failed at {n} tokens: {e}"));
-                    clean = false;
                     GraphicsTry { adapter: a, ms: None, cosine: None }
                 }
             };
             tries.push(LengthTry { tokens: n, cpu_ms, graphics: t });
-            if wins(cpu_ms, &t).0 {
+            if wins(cpu_ms, &t, SAME_VECTORS).0 {
                 walking.push((a, g));
             } else {
                 stopped.push((a, g));
@@ -141,7 +139,7 @@ pub(crate) fn walk<G>(
         reason.push_str(&n);
     }
     let chosen = choice.and_then(|(a, from)| walking.into_iter().chain(stopped).find(|(i, _)| *i == a).map(|(_, g)| (a, from, g)));
-    Ok(Walked { chosen, reason, clean })
+    Ok(Walked { chosen, reason })
 }
 
 fn same_length_cosine(a: &[f32], b: &[f32]) -> f32 {
@@ -233,11 +231,17 @@ impl PassageEmbedder {
     fn measure(&self, state: &mut State, ids: &[i64]) {
         let lengths = ladder(self.cpu.token_limit());
         let adapters: Vec<(u32, String)> = self.adapters.iter().map(|a| (a.index, a.name.clone())).collect();
-        let cpu = &self.cpu;
+        // A CPU session of its own, loaded only once an adapter has loaded: questions keep the
+        // shared one meanwhile, and the memory of the longest input goes with it afterwards.
+        let mut own: Option<OrtEmbedder> = None;
         let walked = walk(
             &lengths,
             &adapters,
             &mut |n| {
+                if own.is_none() {
+                    own = Some(OrtEmbedder::load(&self.model)?);
+                }
+                let cpu = own.as_ref().expect("just loaded");
                 let (ids, mask) = input_of(ids, n);
                 timed(|| cpu.embed_tokens(ids, mask, None, None))
             },
@@ -253,7 +257,7 @@ impl PassageEmbedder {
                 let from_tokens = w.chosen.as_ref().map_or(0, |c| c.1);
                 let adapter = w.chosen.as_ref().map(|c| c.0);
                 state.graphics = w.chosen.map(|(adapter, from_tokens, embedder)| Graphics { adapter, from_tokens, embedder });
-                WayEvent::Chosen { adapter, from_tokens, reason: w.reason, clean: w.clean }
+                WayEvent::Chosen { adapter, from_tokens, reason: w.reason, clean: true }
             }
             Err(e) => WayEvent::Chosen { adapter: None, from_tokens: 0, reason: format!("measuring failed on the CPU: {e}"), clean: false },
         };
