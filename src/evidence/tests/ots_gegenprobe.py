@@ -3,9 +3,10 @@ python-opentimestamps 0.5). Aufgerufen von `gegenprobe_tests.rs` mit dem Python 
 
     python -I ots_gegenprobe.py <ordner>
 
-Der Ordner enthält `manifest.json` ({"headers": {Höhe: Kopf-Hex}, "files": [{"ots", "expect", "height"}],
+Der Ordner enthält `manifest.json` ({"headers": {Höhe: Kopf-Hex}, "files": [{"ots", "expect", "height", "digest"?}],
 "trees": [{"leaves": [Hex], "root": Hex}]}) und die Dateien. Je `.ots`: Lesen und Zurückschreiben (gleiche Bytes),
-`ots info`, `ots verify` (Ziel = Dateiname ohne `.ots`, der Client vergleicht dessen SHA-256) gegen einen nachgebildeten
+`ots info`, `ots verify` (Ziel = Dateiname ohne `.ots`, der Client vergleicht dessen SHA-256; mit `digest` stattdessen
+`-d <digest>`, für Nachweise, deren Datei nicht dabei ist) gegen einen nachgebildeten
 Bitcoin-Knoten mit den drei Abfragen aus AP0/R4 (`getblockcount`, `getblockhash`, `getblockheader`), im Prozess statt
 als JSON-RPC-Dienst, weil lokale Sockets in der Sandbox gesperrt sind. `ots upgrade` (das in `verify` steckt) ist
 abgeschaltet: kein Netz. Je Baum: `make_merkle_tree` des Clients über die Blätter. Ausgabe: JSON auf stdout.
@@ -101,7 +102,8 @@ for f in manifest["files"]:
     except Exception as e:  # noqa: BLE001
         rundlauf = f"Ausnahme: {e!r}"
     info_code, info_out, _ = befehl(["info", str(pfad)])
-    verify_code, _, zeilen = befehl(["verify", str(pfad)])
+    ziel = ["-d", f["digest"]] if f.get("digest") else []
+    verify_code, _, zeilen = befehl(["verify", *ziel, str(pfad)])
     erfolg = [z for z in zeilen if z.startswith("Success! Bitcoin block")]
     ergebnis["files"].append({"ots": f["ots"], "rundlauf": rundlauf, "info": info_code == 0 and "File sha256 hash" in info_out,
                               "verify_code": verify_code, "erfolg": erfolg, "zeilen": zeilen[-3:]})
