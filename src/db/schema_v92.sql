@@ -16,10 +16,15 @@
 --   `seen_at` device time in ms (a statement only: the date comes from the block). `state` open | sent | stamped.
 -- `stamp_rounds`: one Merkle tree sent to the calendars. `root` UNIQUE (a received round is matched by its root).
 --   `calendars_enc` JSON {uri: hex of the calendar's timestamp from the root (ops + attestations, `ots.rs`)}.
---   `state` pending | confirming (block known, following blocks missing) | complete | failed.
---   `block_height`/`block_header` (80 bytes)/`follow_headers` (11 × 80 bytes): checked by `evidence/block.rs`, so date
---   and depth check without network. `confirmed_by` calendars whose Bitcoin attestation checked (goal 2).
---   `checked_at` last upgrade attempt (unix s), `tries` attempts without news.
+--   `state` pending | confirming (a block known, its following blocks missing) | complete | failed.
+--   `confirmed_by` calendars whose Bitcoin attestation checked, each in its own block (goal 2: two independent ones).
+--   `checked_at` last upgrade attempt (unix s), `tries` attempts without news (also failed ones).
+-- `stamp_round_blocks`: the blocks a round's calendars confirmed in (calendars bundle on their own, so two may name
+--   different blocks): `header` (80 bytes) checked by `evidence/block.rs`, `follow_headers` the 11 following ones
+--   (880 bytes; NULL while missing = confirming), so date and depth check without network. The date is the earliest
+--   fully checked block.
+-- `evidence_lease`: the one pass at work on the proofs (two programs on one data folder never send a round twice);
+--   `holder` one running program, `expires_at` (ms) renewed while it works.
 -- `evidence_proofs`: per round a row is in, its path from the row's root to the round's root (`ots::encode_ops`).
 -- `evidence_cases`/`evidence_case_items`: a case and its items (AP5); the paid fields are the purchase ledger
 --   (`handbuch/kauf.md`): `paid` NULL | single | subscription | device, `paid_items` JSON list of file hashes the
@@ -53,13 +58,24 @@ CREATE TABLE stamp_rounds (
   sent_at INTEGER NOT NULL,
   calendars_enc TEXT NOT NULL,
   state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'confirming', 'complete', 'failed')),
-  block_height INTEGER,
-  block_header BLOB,
-  follow_headers BLOB,
   confirmed_by INTEGER NOT NULL DEFAULT 0,
   checked_at INTEGER,
   tries INTEGER NOT NULL DEFAULT 0,
   key_gen INTEGER NOT NULL
+);
+
+CREATE TABLE stamp_round_blocks (
+  round_id INTEGER NOT NULL REFERENCES stamp_rounds(id),
+  height INTEGER NOT NULL,
+  header BLOB NOT NULL,
+  follow_headers BLOB,
+  PRIMARY KEY (round_id, height)
+);
+
+CREATE TABLE evidence_lease (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  holder TEXT NOT NULL,
+  expires_at INTEGER NOT NULL
 );
 
 CREATE TABLE evidence_proofs (

@@ -171,7 +171,7 @@ impl CheckedBlock {
         &self.follow
     }
 
-    /// The 11 following headers as stored (`stamp_rounds.follow_headers`, 880 bytes).
+    /// The 11 following headers as stored (`stamp_round_blocks.follow_headers`, 880 bytes).
     pub fn follow_bytes(&self) -> Vec<u8> {
         self.follow.iter().flat_map(|h| h.0).collect()
     }

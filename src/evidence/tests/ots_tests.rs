@@ -140,6 +140,36 @@ fn strict_reader_refuses_what_matrix_does_not_write() {
     assert_eq!(DetachedFile::read(&ok, ots::Limits { max_bytes: ok.len() - 1, max_ops: 10 }), Err(OtsError::TooLarge(ok.len() - 1)));
 }
 
+/// A calendar that answers more and more (the same pending stamp again and again, or a bloated one) never grows the
+/// stored stamp past what reading accepts: the merge that would cross the bound is refused and changes nothing.
+#[test]
+fn merge_at_stops_at_the_bound() {
+    let mut t = Timestamp::new(vec![1; 32]);
+    t.chain(&[Op::Append(vec![7; 16]), Op::Sha256]).unwrap().attest(Attestation::Pending { uri: "https://a.example".into() });
+    let commitment = t.attestations()[0].0.to_vec();
+    let mut grew = 0;
+    loop {
+        let mut answer = Timestamp::new(commitment.clone());
+        answer.chain(&[Op::Append((grew as u32).to_le_bytes().repeat(8)), Op::Sha256]).unwrap().attest(Attestation::Pending { uri: "https://a.example".into() });
+        let before = t.to_bytes();
+        match t.merge_at(&answer, ots::FILE) {
+            Ok(n) => {
+                assert_eq!(n, 1);
+                grew += 1;
+            }
+            Err(e) => {
+                assert!(matches!(e, OtsError::TooManyOps(_) | OtsError::TooLarge(_)), "{e}");
+                assert_eq!(t.to_bytes(), before, "a refused merge changes nothing");
+                break;
+            }
+        }
+        assert!(grew < 10_000, "no bound");
+    }
+    assert!(grew > 10, "ordinary upgrades still merge");
+    let b = t.to_bytes();
+    assert!(Timestamp::read(&b, &[1; 32], ots::FILE).is_ok(), "what was kept still reads");
+}
+
 /// A calendar's answer for a commitment this proof does not contain is merged nowhere: the proof stays as it was.
 #[test]
 fn merge_at_ignores_an_answer_for_another_commitment() {
@@ -148,7 +178,7 @@ fn merge_at_ignores_an_answer_for_another_commitment() {
     let before = t.to_bytes();
     let mut foreign = Timestamp::new(vec![2; 32]);
     foreign.chain(&[Op::Sha256]).unwrap().attest(Attestation::Bitcoin { height: 1 });
-    assert_eq!(t.merge_at(&foreign), 0);
+    assert_eq!(t.merge_at(&foreign, ots::FILE).unwrap(), 0);
     assert_eq!(t.to_bytes(), before);
 }
 

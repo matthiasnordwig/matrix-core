@@ -142,13 +142,23 @@ fn rounds_move_rows_from_open_to_stamped() {
     let mut s = db.stamp_round(&k, r).unwrap();
     assert_eq!(db.round_by_root(&[2; 32]).unwrap(), Some(r));
     s.state = "complete".into();
-    s.block_height = Some(900_000);
+    s.blocks = vec![
+        RoundBlock { height: 900_000, header: vec![1; 80], follow: Some(vec![2; 880]) },
+        RoundBlock { height: 900_003, header: vec![3; 80], follow: None },
+    ];
     s.calendars.insert("https://bob.example".into(), vec![1, 2, 3]);
     db.update_round(&k, &s).unwrap();
     assert_eq!(db.stamp_round(&k, r).unwrap(), s);
     assert_eq!(db.stamped_evidence().unwrap(), ids[..2].to_vec());
     assert_eq!(db.proofs_of(&k, ids[0]).unwrap()[0].1, vec![0x08, 0x08]);
-    assert_eq!(db.round_infos_of(ids[1]).unwrap()[0].block_height, Some(900_000));
+    assert_eq!(db.round_infos_of(ids[1]).unwrap()[0].blocks, s.blocks, "two calendars, each in its own block");
+    // followers that arrive later fill the block in; a write without them keeps them
+    s.blocks[1].follow = Some(vec![4; 880]);
+    db.update_round(&k, &s).unwrap();
+    s.blocks[0].follow = None;
+    db.update_round(&k, &s).unwrap();
+    let kept = db.stamp_round(&k, r).unwrap().blocks;
+    assert_eq!((kept[0].follow.as_deref(), kept[1].follow.as_deref()), (Some(&[2u8; 880][..]), Some(&[4u8; 880][..])));
 }
 
 #[test]
@@ -164,10 +174,40 @@ fn second_round_takes_rows_whose_only_round_still_waits() {
     // a row already in a second round is not taken again
     db.record_round(&k, &round(3, vec![(ids[1], vec![])], 300)).unwrap();
     assert_eq!(db.evidence_for_second_round(200).unwrap(), vec![ids[0]]);
-    // a round whose block is known is no longer waiting for a calendar
+    // a round whose block is known but not yet its followers still waits: its rows go on as well
     confirming.state = "confirming".into();
     db.update_round(&k, &confirming).unwrap();
+    assert_eq!(db.evidence_for_second_round(200).unwrap(), vec![ids[0]]);
+    // complete: done
+    confirming.state = "complete".into();
+    db.update_round(&k, &confirming).unwrap();
     assert!(db.evidence_for_second_round(200).unwrap().is_empty());
+}
+
+#[test]
+fn a_failed_round_opens_rows_in_no_other_live_round() {
+    let db = Database::open_in_memory().unwrap();
+    let k = keys();
+    let mut rng = Rng(8);
+    let ids: Vec<i64> = (0..3).map(|_| db.add_evidence(&k, &new(&mut rng, None, None)).unwrap().unwrap()).collect();
+    let first = db.record_round(&k, &round(1, ids.iter().map(|i| (*i, vec![])).collect(), 100)).unwrap();
+    // ids[2] is also in a second round that still waits
+    db.record_round(&k, &round(2, vec![(ids[2], vec![])], 300)).unwrap();
+    let mut f = db.stamp_round(&k, first).unwrap();
+    f.state = "failed".into();
+    db.update_round(&k, &f).unwrap();
+    assert_eq!(db.open_evidence(10).unwrap(), vec![ids[0], ids[1]], "open again, into the next round");
+    assert_eq!(db.evidence_info(ids[2]).unwrap().unwrap().state, "sent");
+}
+
+#[test]
+fn one_program_holds_the_lease() {
+    let db = Database::open_in_memory().unwrap();
+    assert!(db.try_evidence_lease("a", 1_000, 60_000).unwrap());
+    assert!(!db.try_evidence_lease("b", 2_000, 60_000).unwrap(), "a holds it");
+    assert!(db.try_evidence_lease("a", 30_000, 60_000).unwrap(), "renewed by its holder");
+    assert!(!db.try_evidence_lease("b", 89_999, 60_000).unwrap());
+    assert!(db.try_evidence_lease("b", 90_001, 60_000).unwrap(), "expired: b takes it");
 }
 
 #[test]

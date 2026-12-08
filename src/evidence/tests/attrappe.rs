@@ -174,7 +174,7 @@ pub fn confirm(cal: &mut Calendar, root: &[u8], chain: &mut Chain, rng: &mut Rng
     let time = chain.headers.last().map_or(chain.start, |h| h.time() + 600);
     let height = chain.push(&merkle, time);
     let upgrade = stamp(&commitment, &up, Attestation::Bitcoin { height });
-    assert_eq!(t.merge_at(&upgrade), 1);
+    assert_eq!(t.merge_at(&upgrade, crate::evidence::ots::FILE).unwrap(), 1);
     chain.grow(FOLLOW, rng);
     (t, height, [digest, up].concat())
 }

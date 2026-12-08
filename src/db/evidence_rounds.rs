@@ -1,20 +1,21 @@
-//! CRUD for `stamp_rounds` and `evidence_proofs` (schema_v92): a round is recorded in one step after the calendars
-//! answered (a crash before leaves its rows open, which does no harm, plan 5.8); its state moves on as calendars are
-//! upgraded and blocks checked (`complete` marks its rows stamped). The calendars' answers and each row's path are
-//! sealed with the fixed evidence key; block headers stay open (they are public and checked again on every read).
+//! CRUD for `stamp_rounds`, `stamp_round_blocks`, `evidence_proofs` and the pass's lease (schema_v92): a round is
+//! recorded in one step after the calendars answered (a crash before leaves its rows open, which does no harm, plan
+//! 5.8); its state moves on as calendars are upgraded and blocks checked (`complete` marks its rows stamped, `failed`
+//! opens rows in no other live round). Each calendar may confirm in its own block, all are kept. The calendars'
+//! answers and each row's path are sealed with the fixed evidence key; block headers stay open (they are public and
+//! checked again on every read).
 
 use std::collections::BTreeMap;
 
 use rusqlite::{params, OptionalExtension};
 
 use super::evidence::err;
-use super::models::{NewRound, RoundInfo, StampRound};
+use super::models::{NewRound, RoundBlock, RoundInfo, StampRound};
 use super::{CoreError, Database, Result};
 use crate::evidence::fields::hex;
 use crate::evidence::keys::EvidenceKeys;
 
-const ROUND_COLUMNS: &str = "id, root, leaves, sent_at, calendars_enc, state, block_height, block_header, follow_headers,
-    confirmed_by, checked_at, tries, key_gen";
+const ROUND_COLUMNS: &str = "id, root, leaves, sent_at, calendars_enc, state, confirmed_by, checked_at, tries, key_gen";
 
 fn calendars_text(c: &BTreeMap<String, Vec<u8>>) -> String {
     let m: BTreeMap<&str, String> = c.iter().map(|(k, v)| (k.as_str(), hex(v))).collect();
@@ -92,18 +93,15 @@ impl Database {
                     r.get::<_, i64>(3)?,
                     r.get::<_, String>(4)?,
                     r.get::<_, String>(5)?,
-                    r.get::<_, Option<u32>>(6)?,
-                    r.get::<_, Option<Vec<u8>>>(7)?,
-                    r.get::<_, Option<Vec<u8>>>(8)?,
-                    r.get::<_, i64>(9)?,
-                    r.get::<_, Option<i64>>(10)?,
-                    r.get::<_, i64>(11)?,
-                    r.get::<_, u32>(12)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, Option<i64>>(7)?,
+                    r.get::<_, i64>(8)?,
+                    r.get::<_, u32>(9)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         raw.into_iter()
-            .map(|(id, root, leaves, sent_at, cal, state, block_height, block_header, follow_headers, confirmed_by, checked_at, tries, version)| {
+            .map(|(id, root, leaves, sent_at, cal, state, confirmed_by, checked_at, tries, version)| {
                 let text = keys.open(version, "stamp_rounds", "calendars_enc", id, &cal).map_err(err)?;
                 Ok(StampRound {
                     id,
@@ -112,9 +110,7 @@ impl Database {
                     sent_at,
                     calendars: read_calendars(&text)?,
                     state,
-                    block_height,
-                    block_header,
-                    follow_headers,
+                    blocks: self.round_blocks(id)?,
                     confirmed_by,
                     checked_at,
                     tries,
@@ -123,21 +119,51 @@ impl Database {
             .collect()
     }
 
-    /// Writes a round's progress back (calendars after an upgrade, block, state). `complete` marks its rows stamped.
+    fn round_blocks(&self, round_id: i64) -> Result<Vec<RoundBlock>> {
+        let mut stmt = self.conn.prepare("SELECT height, header, follow_headers FROM stamp_round_blocks WHERE round_id = ?1 ORDER BY height")?;
+        let rows = stmt
+            .query_map([round_id], |r| Ok(RoundBlock { height: r.get(0)?, header: r.get(1)?, follow: r.get(2)? }))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Writes a round's progress back (calendars after an upgrade, blocks, state, also after a failed attempt).
+    /// `complete` marks its rows stamped; `failed` opens again the rows that are in no other round still waiting or
+    /// done, so no row stays `sent` for ever (they go into the next round).
     pub fn update_round(&self, keys: &EvidenceKeys, r: &StampRound) -> Result<()> {
         self.in_savepoint("update_round", || {
             let (version, cal) = keys.seal("stamp_rounds", "calendars_enc", r.id, &calendars_text(&r.calendars));
             self.conn.execute(
-                "UPDATE stamp_rounds SET calendars_enc = ?1, key_gen = ?2, state = ?3, block_height = ?4, block_header = ?5,
-                     follow_headers = ?6, confirmed_by = ?7, checked_at = ?8, tries = ?9 WHERE id = ?10",
-                params![cal, version, r.state, r.block_height, r.block_header, r.follow_headers, r.confirmed_by, r.checked_at, r.tries, r.id],
+                "UPDATE stamp_rounds SET calendars_enc = ?1, key_gen = ?2, state = ?3, confirmed_by = ?4, checked_at = ?5, tries = ?6
+                 WHERE id = ?7",
+                params![cal, version, r.state, r.confirmed_by, r.checked_at, r.tries, r.id],
             )?;
-            if r.state == "complete" {
+            for b in &r.blocks {
                 self.conn.execute(
-                    "UPDATE evidence SET state = 'stamped'
-                     WHERE state <> 'stamped' AND id IN (SELECT evidence_id FROM evidence_proofs WHERE round_id = ?1)",
-                    [r.id],
+                    "INSERT INTO stamp_round_blocks (round_id, height, header, follow_headers) VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT (round_id, height) DO UPDATE SET header = excluded.header,
+                         follow_headers = COALESCE(excluded.follow_headers, stamp_round_blocks.follow_headers)",
+                    params![r.id, b.height, b.header, b.follow],
                 )?;
+            }
+            match r.state.as_str() {
+                "complete" => {
+                    self.conn.execute(
+                        "UPDATE evidence SET state = 'stamped'
+                         WHERE state <> 'stamped' AND id IN (SELECT evidence_id FROM evidence_proofs WHERE round_id = ?1)",
+                        [r.id],
+                    )?;
+                }
+                "failed" => {
+                    self.conn.execute(
+                        "UPDATE evidence SET state = 'open'
+                         WHERE state = 'sent' AND id IN (SELECT evidence_id FROM evidence_proofs WHERE round_id = ?1)
+                           AND NOT EXISTS (SELECT 1 FROM evidence_proofs p JOIN stamp_rounds s ON s.id = p.round_id
+                                           WHERE p.evidence_id = evidence.id AND s.state <> 'failed')",
+                        [r.id],
+                    )?;
+                }
+                _ => {}
             }
             Ok(())
         })
@@ -161,13 +187,14 @@ impl Database {
             .collect()
     }
 
-    /// Rows sent once, whose only round is still waiting for a calendar after `before` (unix s): they go into the
-    /// next round as well (plan 5.9, 48 h).
+    /// Rows sent once, whose only round still waits (for a calendar or the following blocks) after `before` (unix
+    /// s): they go into the next round as well (plan 5.9, 48 h). Rows whose rounds all failed are open again
+    /// ([`Database::update_round`]).
     pub fn evidence_for_second_round(&self, before: i64) -> Result<Vec<i64>> {
         let mut stmt = self.conn.prepare(
             "SELECT e.id FROM evidence e JOIN evidence_proofs p ON p.evidence_id = e.id JOIN stamp_rounds s ON s.id = p.round_id
              WHERE e.state = 'sent' GROUP BY e.id
-             HAVING COUNT(*) = 1 AND MAX(s.sent_at) < ?1 AND MAX(s.state) = 'pending' ORDER BY e.id",
+             HAVING COUNT(*) = 1 AND MAX(s.sent_at) < ?1 AND MAX(s.state) IN ('pending', 'confirming') ORDER BY e.id",
         )?;
         let ids = stmt.query_map([before], |r| r.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()?;
         Ok(ids)
@@ -176,23 +203,27 @@ impl Database {
     /// Open columns of the rounds a row is in (status without a key: `evidence_status` of the stand-alone program).
     pub fn round_infos_of(&self, evidence_id: i64) -> Result<Vec<RoundInfo>> {
         let mut stmt = self.conn.prepare(
-            "SELECT s.id, s.sent_at, s.state, s.block_height, s.block_header, s.follow_headers, s.confirmed_by
+            "SELECT s.id, s.sent_at, s.state, s.confirmed_by
              FROM stamp_rounds s JOIN evidence_proofs p ON p.round_id = s.id WHERE p.evidence_id = ?1 ORDER BY s.id",
         )?;
         let rows = stmt
-            .query_map([evidence_id], |r| {
-                Ok(RoundInfo {
-                    id: r.get(0)?,
-                    sent_at: r.get(1)?,
-                    state: r.get(2)?,
-                    block_height: r.get(3)?,
-                    block_header: r.get(4)?,
-                    follow_headers: r.get(5)?,
-                    confirmed_by: r.get(6)?,
-                })
-            })?
+            .query_map([evidence_id], |r| Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+        rows.into_iter()
+            .map(|(id, sent_at, state, confirmed_by)| Ok(RoundInfo { id, sent_at, state, blocks: self.round_blocks(id)?, confirmed_by }))
+            .collect()
+    }
+
+    /// Takes or renews the lease on the proofs' pass for `holder` until `now + ttl` (ms); `false` = another
+    /// running program has it and it has not expired (two programs on one data folder, plan 5.8).
+    pub fn try_evidence_lease(&self, holder: &str, now: i64, ttl: i64) -> Result<bool> {
+        let n = self.conn.execute(
+            "INSERT INTO evidence_lease (id, holder, expires_at) VALUES (1, ?1, ?2)
+             ON CONFLICT (id) DO UPDATE SET holder = excluded.holder, expires_at = excluded.expires_at
+             WHERE evidence_lease.holder = excluded.holder OR evidence_lease.expires_at < ?3",
+            params![holder, now + ttl, now],
+        )?;
+        Ok(n > 0)
     }
 
     /// Whether a round with this root exists (a received round is matched by its root, plan 5.16).

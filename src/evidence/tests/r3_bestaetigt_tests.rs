@@ -57,7 +57,7 @@ fn real_upgrades_merge_into_a_checked_block() {
         let open: Vec<Vec<u8>> = t.attestations().iter().map(|(m, _)| m.to_vec()).collect();
         assert_eq!(open.len(), 1, "{cal}");
         match read_answer(status, &fixture(&format!("r3-up-{cal}.bin")), &open[0]) {
-            CalendarAnswer::Stamp(u) => assert!(t.merge_at(&u) > 0, "{cal}"),
+            CalendarAnswer::Stamp(u) => assert!(t.merge_at(&u, ots::FILE).unwrap() > 0, "{cal}"),
             CalendarAnswer::Open => {
                 assert_eq!(status, 404, "{cal}");
                 continue;

@@ -201,14 +201,34 @@ impl Timestamp {
     }
 
     /// Merges `other` into every node whose message is `other`'s (a calendar's upgrade for a pending commitment,
-    /// like `ots upgrade`); how many nodes took it.
-    pub fn merge_at(&mut self, other: &Timestamp) -> usize {
+    /// like `ots upgrade`); how many nodes took it. Refused, with nothing merged, when the result could exceed
+    /// `limits` (bound before merging: a calendar answering more and more must never grow a stored stamp past what
+    /// reading accepts).
+    pub fn merge_at(&mut self, other: &Timestamp, limits: Limits) -> Result<usize, OtsError> {
+        let hits = self.nodes_with(&other.msg);
+        if hits == 0 {
+            return Ok(0);
+        }
+        if self.op_count() + hits * other.op_count() > limits.max_ops {
+            return Err(OtsError::TooManyOps(limits.max_ops));
+        }
+        if self.to_bytes().len() + hits * other.to_bytes().len() > limits.max_bytes {
+            return Err(OtsError::TooLarge(limits.max_bytes));
+        }
+        Ok(self.merge_into(other))
+    }
+
+    fn nodes_with(&self, msg: &[u8]) -> usize {
+        usize::from(self.msg == msg) + self.ops.values().map(|s| s.nodes_with(msg)).sum::<usize>()
+    }
+
+    fn merge_into(&mut self, other: &Timestamp) -> usize {
         let mut n = 0;
         if self.msg == other.msg && self.merge(other).is_ok() {
             n += 1;
         }
         for sub in self.ops.values_mut() {
-            n += sub.merge_at(other);
+            n += sub.merge_into(other);
         }
         n
     }

@@ -78,9 +78,8 @@ pub struct StampRound {
     pub calendars: BTreeMap<String, Vec<u8>>,
     /// pending | confirming | complete | failed
     pub state: String,
-    pub block_height: Option<u32>,
-    pub block_header: Option<Vec<u8>>,
-    pub follow_headers: Option<Vec<u8>>,
+    /// The blocks its calendars confirmed in (`stamp_round_blocks`), lowest first.
+    pub blocks: Vec<RoundBlock>,
     pub confirmed_by: i64,
     pub checked_at: Option<i64>,
     pub tries: i64,
@@ -92,10 +91,16 @@ pub struct RoundInfo {
     pub id: i64,
     pub sent_at: i64,
     pub state: String,
-    pub block_height: Option<u32>,
-    pub block_header: Option<Vec<u8>>,
-    pub follow_headers: Option<Vec<u8>>,
+    pub blocks: Vec<RoundBlock>,
     pub confirmed_by: i64,
+}
+
+/// A block a round's calendar confirmed in: header and, once there, the 11 following headers (open, public data).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoundBlock {
+    pub height: u32,
+    pub header: Vec<u8>,
+    pub follow: Option<Vec<u8>>,
 }
 
 /// Counts for the status line and `evidence_status`.

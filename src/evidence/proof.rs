@@ -64,7 +64,7 @@ pub fn assemble(row: &Row, g: Group, rounds: &[RoundProof]) -> Result<DetachedFi
     Ok(file)
 }
 
-/// A confirming block as stored (`stamp_rounds.block_height`, `block_header`, `follow_headers`).
+/// A confirming block as stored (`stamp_round_blocks`: `height`, `header`, `follow_headers`).
 #[derive(Debug, Clone, Copy)]
 pub struct StoredBlock<'a> {
     pub height: u32,
