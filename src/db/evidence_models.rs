@@ -140,3 +140,32 @@ pub struct EvidenceCandidate {
     pub sha256: String,
     pub byte_size: i64,
 }
+
+/// A case with its title opened (`evidence_cases`, `evidence_case_items.rs`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CaseRow {
+    pub id: i64,
+    pub uuid: String,
+    pub title: String,
+    pub created_at: i64,
+    /// NULL | single | subscription | device
+    pub paid: Option<String>,
+    /// Folder of the report last written, its time (ms) and language.
+    pub report_path: Option<String>,
+    pub report_at: Option<i64>,
+    pub report_lang: Option<String>,
+    /// Number of items.
+    pub items: i64,
+}
+
+/// One item of a case; `shown` opened (JSON written by services `evidence/cases.rs`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaseItem {
+    pub position: i64,
+    pub evidence_id: Option<i64>,
+    pub remote_device: Option<String>,
+    pub remote_evidence: Option<i64>,
+    pub shown: String,
+    /// Only the checksum, without the file (data of other people, plan §7).
+    pub hash_only: bool,
+}

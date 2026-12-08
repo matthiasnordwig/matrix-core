@@ -1,8 +1,9 @@
-//! Tests for `evidence.rs`, `evidence_rounds.rs`, `evidence_cases.rs` (schema_v92): the migration from v91 keeps every
+//! Tests for `evidence.rs`, `evidence_rounds.rs`, `evidence_cases.rs`, `evidence_case_items.rs` (schema_v92): the migration from v91 keeps every
 //! table and adds the five; a proof outlives its document and collection (never a cascade from elsewhere); what is
 //! stored reads back exactly (property, also the leaves), sealed values open only in their own row and column and with
 //! their key version; one open version per file; a round marks its rows sent, `complete` stamped; the 48-h second
-//! round picks only rows whose one round still waits; deleting a proof is refused while a case shows it; the ledger's
+//! round picks only rows whose one round still waits; deleting a proof is refused while a case shows it; case items keep
+//! their order and open only in place, versions follow the chain both ways; the ledger's
 //! refunded transactions only grow.
 
 use std::collections::BTreeMap;
@@ -326,4 +327,53 @@ fn counts_name_the_oldest_waiting_round_and_the_failed_ones() {
     db.update_round(&k, &gave_up).unwrap();
     let c = db.evidence_counts().unwrap();
     assert_eq!((c.rounds_waiting, c.oldest_waiting_at, c.rounds_failed), (2, Some(200), 1), "the failed round no longer waits");
+}
+
+#[test]
+fn case_items_keep_order_open_in_place_and_name_the_case() {
+    let db = Database::open_in_memory().unwrap();
+    let k = keys();
+    let mut rng = Rng(9);
+    let a = db.add_evidence(&k, &new(&mut rng, None, None)).unwrap().unwrap();
+    let b = db.add_evidence(&k, &new(&mut rng, None, None)).unwrap().unwrap();
+    let case = db.create_evidence_case(&k, "u-2", "Water damage", 3).unwrap();
+    assert_eq!(db.add_case_item(&k, case, a, "{\"name\":\"a\"}", false).unwrap(), Some(0));
+    assert_eq!(db.add_case_item(&k, case, b, "{\"name\":\"b\"}", true).unwrap(), Some(1));
+    assert_eq!(db.add_case_item(&k, case, a, "{}", false).unwrap(), None, "a proof is in a case once");
+    let items = db.case_items(&k, case).unwrap();
+    assert_eq!(items.iter().map(|i| (i.evidence_id, i.shown.as_str(), i.hash_only)).collect::<Vec<_>>(),
+        vec![(Some(a), "{\"name\":\"a\"}", false), (Some(b), "{\"name\":\"b\"}", true)]);
+    // a sealed value moved to another position does not open
+    db.conn.execute("UPDATE evidence_case_items SET shown_enc = (SELECT shown_enc FROM evidence_case_items WHERE position = 0) WHERE position = 1", []).unwrap();
+    assert!(db.case_items(&k, case).is_err());
+    db.update_case_item(&k, case, 1, "{\"name\":\"b2\"}", false).unwrap();
+    assert_eq!(db.case_items(&k, case).unwrap()[1].shown, "{\"name\":\"b2\"}");
+    assert_eq!(db.cases_with_evidence(&k, a).unwrap(), vec!["Water damage".to_string()]);
+    assert!(!db.delete_evidence(a).unwrap(), "refused while the case shows it");
+    assert!(db.remove_case_item(case, 0).unwrap());
+    assert_eq!(db.add_case_item(&k, case, a, "{}", false).unwrap(), Some(2), "positions only grow");
+    let c = db.evidence_case(&k, "u-2").unwrap().unwrap();
+    assert_eq!((c.title.as_str(), c.items), ("Water damage", 2));
+    assert!(db.rename_evidence_case(&k, "u-2", "Flood").unwrap());
+    assert!(db.set_case_report("u-2", "/r/u-2", 7, "de").unwrap());
+    let c = &db.evidence_cases(&k).unwrap()[0];
+    assert_eq!((c.title.as_str(), c.report_lang.as_deref()), ("Flood", Some("de")));
+    assert!(db.delete_evidence_case("u-2").unwrap());
+    assert!(db.evidence_info(a).unwrap().is_some(), "deleting a case never deletes a proof");
+    assert!(db.delete_evidence(a).unwrap());
+}
+
+#[test]
+fn versions_follow_the_chain_both_ways() {
+    let db = Database::open_in_memory().unwrap();
+    let k = keys();
+    let mut rng = Rng(10);
+    let ids: Vec<i64> = (0..4).map(|_| db.add_evidence(&k, &new(&mut rng, None, None)).unwrap().unwrap()).collect();
+    for w in ids[..3].windows(2) {
+        db.conn.execute("UPDATE evidence SET superseded_by = ?1 WHERE id = ?2", [w[1], w[0]]).unwrap();
+    }
+    let of = |id| db.evidence_versions(id).unwrap().into_iter().map(|e| e.id).collect::<Vec<_>>();
+    assert_eq!(of(ids[1]), vec![ids[0], ids[2]]);
+    assert_eq!(of(ids[0]), vec![ids[1], ids[2]]);
+    assert!(of(ids[3]).is_empty(), "another file");
 }

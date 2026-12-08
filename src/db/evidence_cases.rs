@@ -1,6 +1,7 @@
 //! CRUD for `evidence_cases` (schema_v92) as far as the purchase ledger needs it (`handbuch/kauf.md`): a case by its
 //! UUID with its paid fields, all cases, saving the paid fields. The title is sealed with the fixed evidence key; the
-//! paid fields stay open (the receipt is Apple's signed JWS, checked again wherever it is used). Items and reports: AP5.
+//! paid fields stay open (the receipt is Apple's signed JWS, checked again wherever it is used). Items, reports, listing:
+//! `evidence_case_items.rs`.
 
 use rusqlite::{params, OptionalExtension};
 

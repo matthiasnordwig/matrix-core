@@ -67,6 +67,7 @@ mod hashed_files;
 mod evidence;
 mod evidence_rounds;
 mod evidence_cases;
+mod evidence_case_items;
 mod evidence_models;
 mod places;
 #[cfg(test)]
