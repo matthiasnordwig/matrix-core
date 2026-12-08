@@ -13,7 +13,6 @@ use std::time::Instant;
 
 use llama_cpp_2::context::LlamaContext;
 use llama_cpp_2::llama_batch::LlamaBatch;
-use llama_cpp_2::model::AddBos;
 use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
 
@@ -39,7 +38,7 @@ const TEXT: &str = "The committee met on a Tuesday morning to review the quarter
 /// Rows per second for each of `candidates` places (ascending, each at most [`ROWS`]).
 pub fn rows_per_second(engine: &GgufEngine, kv_quantization: Option<&str>, cpu_threads: Option<i64>, candidates: &[usize]) -> Result<Vec<(usize, f64)>, String> {
     let model = engine.model();
-    let text: Vec<LlamaToken> = model.str_to_token(&TEXT.repeat(32), AddBos::Always).map_err(|e| format!("tokenize: {e}"))?;
+    let text: Vec<LlamaToken> = model.vocab().tokenize(TEXT.repeat(32).as_bytes(), true, true);
     let need = SHARED + ROWS * READ;
     if text.len() < need {
         return Err(format!("probe text too short: {} tokens", text.len()));

@@ -19,7 +19,7 @@ use std::time::Instant;
 use llama_cpp_2::context::params::LlamaContextParams;
 use llama_cpp_2::context::LlamaContext;
 use llama_cpp_2::llama_batch::LlamaBatch;
-use llama_cpp_2::model::{AddBos, LlamaModel};
+use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
 
@@ -67,10 +67,7 @@ pub fn agree(a: &[LlamaToken], b: &[LlamaToken]) -> bool {
 /// The quick test for `gpu_engine` (loaded on the graphics unit) against a CPU twin of `model_path`.
 pub fn probe(gpu_engine: &GgufEngine, model_path: &str, n_ctx: u32) -> Probe {
     let model = gpu_engine.model();
-    let (counting, passage) = match (tokens(model, COUNTING), passage_tokens(model)) {
-        (Ok(c), Ok(p)) => (c, p),
-        _ => return Probe { gpu: None, cpu: None, agree: false },
-    };
+    let (counting, passage) = (tokens(model, COUNTING), passage_tokens(model));
     let gpu = (|| -> Result<(Vec<LlamaToken>, f64), String> {
         let mut ctx = context(model, n_ctx)?;
         let continued = run(&mut ctx, &counting, None)?.0;
@@ -99,15 +96,15 @@ pub fn probe(gpu_engine: &GgufEngine, model_path: &str, n_ctx: u32) -> Probe {
     }
 }
 
-fn tokens(model: &LlamaModel, text: &str) -> Result<Vec<LlamaToken>, String> {
-    model.str_to_token(text, AddBos::Always).map_err(|e| format!("tokenize: {e}"))
+fn tokens(model: &LlamaModel, text: &str) -> Vec<LlamaToken> {
+    model.vocab().tokenize(text.as_bytes(), true, true)
 }
 
 /// The passage repeated up to exactly [`PROMPT_TOKENS`] tokens.
-fn passage_tokens(model: &LlamaModel) -> Result<Vec<LlamaToken>, String> {
-    let mut t = tokens(model, &PASSAGE.repeat(PROMPT_TOKENS / 100 + 2))?;
+fn passage_tokens(model: &LlamaModel) -> Vec<LlamaToken> {
+    let mut t = tokens(model, &PASSAGE.repeat(PROMPT_TOKENS / 100 + 2));
     t.truncate(PROMPT_TOKENS);
-    Ok(t)
+    t
 }
 
 fn context(model: &LlamaModel, n_ctx: u32) -> Result<LlamaContext<'_>, String> {

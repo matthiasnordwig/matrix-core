@@ -64,7 +64,7 @@ mod imp {
     use llama_cpp_2::context::params::{LlamaContextParams, LlamaPoolingType};
     use llama_cpp_2::llama_backend::LlamaBackend;
     use llama_cpp_2::llama_batch::LlamaBatch;
-    use llama_cpp_2::model::{AddBos, LlamaModel};
+    use llama_cpp_2::model::LlamaModel;
 
     use crate::db::models::EmbeddingModel;
     use crate::db::embeddings::l2_normalize;
@@ -137,10 +137,7 @@ mod imp {
                 .map_err(|e| CoreError::Embedding(format!("GGUF ctx create: {e}")))?;
 
             // GGUF carries its own tokenizer (add_bos/add_eos come from metadata).
-            let tokens = self
-                .model
-                .str_to_token(text, AddBos::Always)
-                .map_err(|e| CoreError::Embedding(format!("GGUF tokenize: {e}")))?;
+            let tokens = self.model.vocab().tokenize(text.as_bytes(), true, true);
             let n_tokens = tokens.len().min(self.n_ctx as usize);
             if n_tokens == 0 {
                 return Ok(vec![0.0; self.out_dim.max(1)]);

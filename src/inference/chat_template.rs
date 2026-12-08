@@ -7,7 +7,6 @@
 //! list does not know falls back to Jinja too.
 
 use llama_cpp_2::model::{LlamaChatMessage, LlamaChatTemplate, LlamaModel};
-use llama_cpp_2::openai::OpenAIChatTemplateParams;
 
 use super::chat_text::{route_for, TemplateRoute};
 
@@ -45,10 +44,9 @@ fn render_turns(model: &LlamaModel, messages: &[(&str, &str)]) -> Result<String,
 /// templates such as Gemma's write `{{ bos_token }}` themselves) — then the
 /// tokenizer must not add a second one.
 pub fn starts_with_bos(model: &LlamaModel, prompt: &str) -> bool {
-    model
-        .token_to_piece_bytes(model.token_bos(), 32, true, None)
+    let vocab = model.vocab();
+    String::from_utf8(vocab.token_to_piece(vocab.bos(), true, None))
         .ok()
-        .and_then(|b| String::from_utf8(b).ok())
         .is_some_and(|bos| !bos.is_empty() && prompt.starts_with(&bos))
 }
 
@@ -57,22 +55,6 @@ fn jinja(model: &LlamaModel, tmpl: &LlamaChatTemplate, messages: &[(&str, &str)]
         messages.iter().map(|(role, content)| serde_json::json!({ "role": role, "content": content })).collect(),
     )
     .to_string();
-    let params = OpenAIChatTemplateParams {
-        messages_json: &json,
-        tools_json: None,
-        tool_choice: None,
-        json_schema: None,
-        grammar: None,
-        reasoning_format: None,
-        chat_template_kwargs: kwargs,
-        add_generation_prompt: true,
-        use_jinja: true,
-        parallel_tool_calls: false,
-        // A thinking block would eat the answer budget and delay the first token.
-        enable_thinking: false,
-        add_bos: false,
-        add_eos: false,
-        parse_tool_calls: false,
-    };
-    model.apply_chat_template_oaicompat(tmpl, &params).map(|r| r.prompt).map_err(|e| format!("failed to apply chat template: {e}"))
+    // Thinking off: a thinking block would eat the answer budget and delay the first token.
+    model.apply_chat_template_jinja(tmpl, &json, kwargs, false).map_err(|e| format!("failed to apply chat template: {e}"))
 }

@@ -83,7 +83,7 @@ mod imp {
     use llama_cpp_2::context::params::{LlamaContextParams, LlamaPoolingType};
     use llama_cpp_2::llama_backend::LlamaBackend;
     use llama_cpp_2::llama_batch::LlamaBatch;
-    use llama_cpp_2::model::{AddBos, LlamaModel};
+    use llama_cpp_2::model::LlamaModel;
     use llama_cpp_2::token::LlamaToken;
 
     use super::{build_pair_tokens, cap_query_tokens};
@@ -159,8 +159,8 @@ mod imp {
             // Tokenize the query once (with the model's own bos/eos), reuse per doc.
             let query_tokens: Vec<i32> = self
                 .model
-                .str_to_token(query, AddBos::Always)
-                .map_err(|e| CoreError::Embedding(format!("GGUF rerank tokenize query: {e}")))?
+                .vocab()
+                .tokenize(query.as_bytes(), true, true)
                 .into_iter()
                 .map(|t| t.0)
                 .collect();
@@ -174,8 +174,8 @@ mod imp {
                 }
                 let doc_tokens: Vec<i32> = self
                     .model
-                    .str_to_token(doc, AddBos::Always)
-                    .map_err(|e| CoreError::Embedding(format!("GGUF rerank tokenize doc: {e}")))?
+                    .vocab()
+                    .tokenize(doc.as_bytes(), true, true)
                     .into_iter()
                     .map(|t| t.0)
                     .collect();

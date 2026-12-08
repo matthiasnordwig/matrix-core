@@ -47,9 +47,9 @@ pub struct VisionAnswer {
 
 pub struct GgufVisionEngine {
     model: LlamaModel,
-    mtmd: MtmdContext,
+    /// Behind a lock: evaluating needs it exclusively, and the lock serializes calls on one engine.
+    mtmd: Mutex<MtmdContext>,
     n_ctx: u32,
-    busy: Mutex<()>,
 }
 
 /// Whether the projector runs on the graphics unit: with the model, never in the iOS Simulator.
@@ -77,13 +77,16 @@ impl GgufVisionEngine {
             print_timings: false,
             n_threads: std::thread::available_parallelism().map_or(4, |n| n.get() as i32),
             media_marker: CString::new(DEFAULT_MEDIA_MARKER).map_err(|e| e.to_string())?,
+            // The model's own picture budget (-1: llama.cpp takes the projector's default).
+            image_min_tokens: -1,
+            image_max_tokens: -1,
         };
         let mtmd = MtmdContext::init_from_file(mmproj_path, &model, &params)
             .map_err(|e| format!("image projector load {mmproj_path}: {e} (does it belong to this model?)"))?;
         if !mtmd.support_vision() {
             return Err(format!("{mmproj_path} is not an image projector (no vision support)"));
         }
-        Ok(Self { model, mtmd, n_ctx, busy: Mutex::new(()) })
+        Ok(Self { model, mtmd: Mutex::new(mtmd), n_ctx })
     }
 
     /// Answer `prompt` about the pictures `images` (encoded JPEG/PNG bytes, in order);
@@ -91,7 +94,7 @@ impl GgufVisionEngine {
     /// (`Q8_0` / `Q4_0`, else F16). The context is sized to this call
     /// (`vlm_prompt::context_for`), not to the endpoint's full window.
     pub fn describe_pictures(&self, images: &[&[u8]], prompt: &str, max_tokens: u32, kv_quantization: Option<&str>, cpu_threads: Option<i64>) -> Result<VisionAnswer, String> {
-        let _guard = self.busy.lock().unwrap_or_else(|p| p.into_inner());
+        let mut mtmd = self.mtmd.lock().unwrap_or_else(|p| p.into_inner());
         let backend = get_backend()?;
 
         // Tokenize first (needs no llama context) to size the context.
@@ -100,13 +103,12 @@ impl GgufVisionEngine {
         }
         let bitmaps = images
             .iter()
-            .map(|image| MtmdBitmap::from_buffer(&self.mtmd, image).map_err(|e| format!("picture could not be read by the local model: {e}")))
+            .map(|image| MtmdBitmap::from_buffer(&mtmd, image, false).map_err(|e| format!("picture could not be read by the local model: {e}")))
             .collect::<Result<Vec<_>, _>>()?;
         let user_text = user_turn_with_images(prompt, DEFAULT_MEDIA_MARKER, bitmaps.len());
         let text = super::chat_template::render(&self.model, &[("user", &user_text)])?;
         let add_special = !super::chat_template::starts_with_bos(&self.model, &text);
-        let chunks = self
-            .mtmd
+        let chunks = mtmd
             .tokenize(MtmdInputText { text, add_special, parse_special: true }, &bitmaps.iter().collect::<Vec<_>>())
             .map_err(|e| format!("image tokenize: {e}"))?;
         let prompt_tokens = chunks.total_tokens();
@@ -136,23 +138,21 @@ impl GgufVisionEngine {
         }
         let mut ctx = self.model.new_context(backend, ctx_params).map_err(|e| format!("context create: {e}"))?;
         let mut n_past = chunks
-            .eval_chunks(&self.mtmd, &ctx, 0, 0, batch as i32, true)
+            .eval_chunks(&mut mtmd, &mut ctx, 0, 0, batch as i32, true)
             .map_err(|e| format!("image evaluation: {e}"))?;
 
         // Greedy (deterministic, like temperature 0 on the remote path) with a
         // mild repetition penalty: small vision models otherwise loop.
-        let mut sampler = LlamaSampler::chain_simple([LlamaSampler::penalties(64, 1.1, 0.0, 0.0), LlamaSampler::greedy()]);
+        let mut sampler = LlamaSampler::chain_simple([LlamaSampler::penalties(self.model.vocab().n_tokens(), 64, 1.1, 0.0, 0.0), LlamaSampler::greedy()]);
         let mut out = Vec::<u8>::new();
         let mut step = LlamaBatch::new(1, 1);
         let mut idx = -1;
         let hit_limit = super::generation::write_until_limit(max_tokens, || {
             let tok = sampler.sample(&ctx, idx);
-            if self.model.is_eog_token(tok) {
+            if self.model.vocab().is_eog(tok) {
                 return Ok(false);
             }
-            if let Ok(bytes) = self.model.token_to_piece_bytes(tok, 128, true, None) {
-                out.extend_from_slice(&bytes);
-            }
+            out.extend_from_slice(&self.model.vocab().token_to_piece(tok, true, None));
             step.clear();
             step.add(tok, n_past, &[0], true).map_err(|e| format!("batch: {e}"))?;
             n_past += 1;

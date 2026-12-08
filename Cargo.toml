@@ -26,10 +26,11 @@ onnx-download = ["onnx", "ort/download-binaries", "ort/tls-rustls"]
 # ingest and `examples/{image_probe,page_stats}.rs`. `fontdb` (already in the graph
 # through pdf_oxide's renderer) only tells whether the system has any font at all.
 pdf-render = ["pdf_oxide/rendering", "dep:fontdb"]
-# `gguf` also builds llama.cpp's multimodal library (mtmd: image input for
+# `gguf` also builds llama.cpp's `common` library (the model's Jinja chat template,
+# `inference/chat_template.rs`) and its multimodal library (mtmd: image input for
 # local vision models, `inference/gguf_vlm.rs`) — it builds on every target
 # that builds llama.cpp (macOS, iOS device, iOS simulator), so no extra feature.
-gguf = ["dep:llama-cpp-2", "llama-cpp-2/mtmd"]
+gguf = ["dep:llama-cpp-2", "llama-cpp-2/mtmd", "llama-cpp-2/common"]
 gguf-metal = ["gguf", "llama-cpp-2/metal"]
 # Windows GPU (AMD, NVIDIA, Intel) via Vulkan; needs the Vulkan SDK at build time
 # (VULKAN_SDK). llama.cpp's backends become DLLs (ggml-vulkan, ggml-cpu-<CPU generation>)
@@ -69,7 +70,7 @@ jiff-tzdb = "0.1"
 # Image decode/resize for the vision embedder (`embedding/vision.rs`); already in
 # the graph via pdf_oxide, so no extra build cost.
 image = { version = "0.25", optional = true, default-features = false, features = ["png", "jpeg"] }
-llama-cpp-2 = { version = "0.1.146", optional = true, default-features = false }
+llama-cpp-2 = { version = "0.1.162", optional = true, default-features = false }
 
 # Apple-only: re-add the CoreML execution provider. iOS runs on the ANE via
 # CoreML; macOS may honor a per-model CoreML/ANE setting (see embedding/onnx.rs).

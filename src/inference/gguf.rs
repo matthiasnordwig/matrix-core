@@ -106,9 +106,9 @@ pub(super) fn context_params(n_ctx: u32, key: &SessionKey) -> LlamaContextParams
 }
 
 /// The sampler of one answer: temperature 0.7 with a mild repetition penalty, fixed seed (`seed.rs`).
-pub(super) fn sampler() -> llama_cpp_2::sampling::LlamaSampler {
+pub(super) fn sampler(n_vocab: i32) -> llama_cpp_2::sampling::LlamaSampler {
     llama_cpp_2::sampling::LlamaSampler::chain_simple(vec![
-        llama_cpp_2::sampling::LlamaSampler::penalties(64, 1.1, 0.0, 0.0),
+        llama_cpp_2::sampling::LlamaSampler::penalties(n_vocab, 64, 1.1, 0.0, 0.0),
         llama_cpp_2::sampling::LlamaSampler::top_k(40),
         llama_cpp_2::sampling::LlamaSampler::top_p(0.9, 1),
         llama_cpp_2::sampling::LlamaSampler::temp(0.7),
@@ -191,10 +191,7 @@ impl GgufEngine {
     /// count an app can budget with instead of an estimate. Needs only the loaded weights'
     /// vocabulary, no context, so it is cheap and safe next to a running generation.
     pub fn count_tokens(&self, text: &str) -> Result<usize, String> {
-        self.model
-            .str_to_token(text, llama_cpp_2::model::AddBos::Never)
-            .map(|t| t.len())
-            .map_err(|e| format!("tokenize: {e}"))
+        Ok(self.model.vocab().tokenize(text.as_bytes(), false, true).len())
     }
 
     /// One chat completion. `stop` is checked before every prompt chunk and every generated
@@ -207,13 +204,8 @@ impl GgufEngine {
         let formatted_prompt = super::chat_template::render(&self.model, messages)?;
 
         // 2. Tokenize (no second BOS when the template wrote one itself)
-        let add_bos = if super::chat_template::starts_with_bos(&self.model, &formatted_prompt) {
-            llama_cpp_2::model::AddBos::Never
-        } else {
-            llama_cpp_2::model::AddBos::Always
-        };
-        let tokens = self.model.str_to_token(&formatted_prompt, add_bos)
-            .map_err(|e| format!("tokenize: {e}"))?;
+        let add_bos = !super::chat_template::starts_with_bos(&self.model, &formatted_prompt);
+        let tokens = self.model.vocab().tokenize(formatted_prompt.as_bytes(), add_bos, true);
 
         // Check if prompt fits in context window
         let available_ctx = self.n_ctx.saturating_sub(max_tokens);
@@ -275,11 +267,11 @@ impl GgufEngine {
     /// messages alone is no fit: templates such as Qwen3's render an assistant turn differently
     /// when it is the last one.) Only for memory that cannot be cut back — attention memory is
     /// cut at any position anyway.
-    fn turn_start(&self, messages: &[(&str, &str)], tokens: &[LlamaToken], add_bos: llama_cpp_2::model::AddBos) -> Option<usize> {
+    fn turn_start(&self, messages: &[(&str, &str)], tokens: &[LlamaToken], add_bos: bool) -> Option<usize> {
         let ((role, _), earlier) = messages.split_last().filter(|(_, e)| self.partial_memory && !e.is_empty())?;
         let emptied: Vec<(&str, &str)> = earlier.iter().copied().chain([(*role, "")]).collect();
         let text = super::chat_template::render(&self.model, &emptied).ok()?;
-        let earlier_tokens = self.model.str_to_token(&text, add_bos).ok()?;
+        let earlier_tokens = self.model.vocab().tokenize(text.as_bytes(), add_bos, true);
         Some(prefix_reuse::shared_len(&earlier_tokens, tokens))
     }
 
@@ -441,7 +433,7 @@ impl GgufEngine {
         let mut n_past = tokens.len() as i32;
         let read = started.elapsed().as_secs_f64();
 
-        let mut chain = sampler();
+        let mut chain = sampler(self.model.vocab().n_tokens());
 
         // Accept prompt tokens into the chain to avoid repeating the prompt
         for &t in tokens {
@@ -460,15 +452,13 @@ impl GgufEngine {
             let next_token = chain.sample(ctx, batch.n_tokens() - 1);
 
             // Check EOS/EOG (handles ChatML <|im_end|>, Llama <|eot_id|>, etc automatically)
-            if self.model.is_eog_token(next_token) {
+            if self.model.vocab().is_eog(next_token) {
                 return Ok(false);
             }
 
             chain.accept(next_token);
 
-            if let Ok(token_bytes) = self.model.token_to_piece_bytes(next_token, 128, true, None) {
-                output.extend_from_slice(&token_bytes);
-            }
+            output.extend_from_slice(&self.model.vocab().token_to_piece(next_token, true, None));
 
             batch.clear();
             batch.add(next_token, n_past, &[0], true).map_err(|e| format!("batch: {e}"))?;

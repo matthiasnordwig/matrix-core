@@ -16,7 +16,7 @@
 //! llama.cpp's own projection (`llama_params_fit` with the context left open): Metal counts what
 //! the system lets the GPU take minus what is allocated, Vulkan only device-local heaps (budget −
 //! usage; shared graphics memory never counts). The services choose the chat context with it
-//! (`local_context.rs`).
+//! (`local_context.rs`). Which model architectures this llama.cpp loads: [`known_architectures`].
 
 use std::sync::{Mutex, OnceLock};
 
@@ -28,6 +28,12 @@ use crate::compute::{Fit, Gpu, Unit};
 
 static BACKEND: OnceLock<LlamaBackend> = OnceLock::new();
 static INIT: Mutex<()> = Mutex::new(());
+
+/// The model architectures (`general.architecture` of a GGUF) the bundled llama.cpp loads; the app
+/// checks a GGUF's header against it before downloading the file.
+pub fn known_architectures() -> &'static [&'static str] {
+    llama_cpp_2::MATRIX_LLAMA_ARCHITECTURES
+}
 
 /// Returns the process-wide llama.cpp backend, initializing it on first use.
 /// Callers map the `String` error into their own error type.

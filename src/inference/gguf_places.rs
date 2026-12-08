@@ -464,7 +464,7 @@ impl<'m> Places<'m> {
                     return;
                 }
                 job.read_secs = job.started.elapsed().as_secs_f64();
-                let mut chain = sampler();
+                let mut chain = sampler(self.model.vocab().n_tokens());
                 // Prompt tokens into the chain, so the answer does not repeat the prompt.
                 for &t in &job.req.tokens {
                     chain.accept(t);
@@ -500,13 +500,11 @@ impl<'m> Places<'m> {
         let job = self.places[p].job.as_mut().expect("running");
         let chain = job.chain.as_mut().expect("set when the prompt was read");
         let tok = chain.sample(&self.ctx, idx);
-        if self.model.is_eog_token(tok) {
+        if self.model.vocab().is_eog(tok) {
             return self.finish(p, false);
         }
         chain.accept(tok);
-        if let Ok(bytes) = self.model.token_to_piece_bytes(tok, 128, true, None) {
-            job.output.extend_from_slice(&bytes);
-        }
+        job.output.extend_from_slice(&self.model.vocab().token_to_piece(tok, true, None));
         job.written += 1;
         job.next = Some(tok);
     }
