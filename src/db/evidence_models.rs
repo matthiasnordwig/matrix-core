@@ -1,4 +1,4 @@
-//! Row types of the timestamp proofs (schema_v92, `evidence.rs`, `evidence_rounds.rs`, `evidence_cases.rs`).
+//! Row types of the timestamp proofs (schema_v92/v93, `evidence.rs`, `evidence_rounds.rs`, `evidence_cases.rs`).
 //! Encrypted columns appear here opened; the database layer seals and opens them with the caller's
 //! [`crate::evidence::keys::EvidenceKeys`].
 
@@ -156,6 +156,13 @@ pub struct CaseRow {
     pub report_lang: Option<String>,
     /// Number of items.
     pub items: i64,
+}
+
+/// The author's note of a case (schema_v93), opened: free text, empty = none; `at` its last change (ms).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct CaseNote {
+    pub text: String,
+    pub at: Option<i64>,
 }
 
 /// One item of a case; `shown` opened (JSON written by services `evidence/cases.rs`).

@@ -123,10 +123,11 @@ impl Database {
             .collect()
     }
 
-    /// Adds proof `evidence_id` to case `case_id` at the end; `None` when the case shows its file already ([`Self::case_shows_file`]).
+    /// Adds proof `evidence_id` to case `case_id` at the end; `None` when the case shows its file already
+    /// ([`Self::case_item_showing_file`]).
     pub fn add_case_item(&self, keys: &EvidenceKeys, case_id: i64, evidence_id: i64, shown: &str, hash_only: bool) -> Result<Option<i64>> {
         self.in_savepoint("add_case_item", || {
-            if self.case_shows_file(keys, case_id, evidence_id)? {
+            if self.case_item_showing_file(keys, case_id, evidence_id)?.is_some() {
                 return Ok(None);
             }
             let position: i64 = self.conn.query_row(
@@ -142,31 +143,54 @@ impl Database {
         })
     }
 
-    /// Whether case `case_id` shows the file of proof `evidence_id` already: that proof, or one of the same file — same
-    /// hash, device and path (the path is sealed) — noted at another time, e.g. a copy in another collection noted a
-    /// pass later (`enqueue`).
-    fn case_shows_file(&self, keys: &EvidenceKeys, case_id: i64, evidence_id: i64) -> Result<bool> {
-        let same: Vec<i64> = {
+    /// The position of the item of case `case_id` that shows the file of proof `evidence_id` already: that proof, or one
+    /// of the same file — same hash, device and path (the path is sealed) — noted at another time, e.g. a copy in another
+    /// collection noted a pass later (`enqueue`), or the file added again after its document was deleted.
+    pub fn case_item_showing_file(&self, keys: &EvidenceKeys, case_id: i64, evidence_id: i64) -> Result<Option<i64>> {
+        let same: Vec<(i64, i64)> = {
             let mut stmt = self.conn.prepare(
-                "SELECT e.id FROM evidence_case_items i JOIN evidence e ON e.id = i.evidence_id JOIN evidence x ON x.id = ?2
-                  WHERE i.case_id = ?1 AND e.sha256 = x.sha256 AND e.device_id = x.device_id",
+                "SELECT i.position, e.id FROM evidence_case_items i JOIN evidence e ON e.id = i.evidence_id JOIN evidence x ON x.id = ?2
+                  WHERE i.case_id = ?1 AND e.sha256 = x.sha256 AND e.device_id = x.device_id ORDER BY i.position",
             )?;
-            let rows = stmt.query_map(params![case_id, evidence_id], |r| r.get(0))?;
+            let rows = stmt.query_map(params![case_id, evidence_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
             rows.collect::<rusqlite::Result<_>>()?
         };
-        if same.contains(&evidence_id) {
-            return Ok(true);
+        if let Some((position, _)) = same.iter().find(|(_, id)| *id == evidence_id) {
+            return Ok(Some(*position));
         }
         if same.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
         let path = self.evidence_row(keys, evidence_id)?.record.path;
-        for id in same {
+        for (position, id) in same {
             if self.evidence_row(keys, id)?.record.path == path {
-                return Ok(true);
+                return Ok(Some(position));
             }
         }
-        Ok(false)
+        Ok(None)
+    }
+
+    /// Puts proof `evidence_id` in place of the item of this device at `position` (same position, `shown` new,
+    /// „hash only“ kept): the file again after the document the item showed was deleted. `false` when there is no
+    /// such item, or another item shows that file (a file is in a case at most once). Whether the checksums match is
+    /// the caller's rule (services `evidence/cases.rs`).
+    pub fn replace_case_item(&self, keys: &EvidenceKeys, case_id: i64, position: i64, evidence_id: i64, shown: &str) -> Result<bool> {
+        self.in_savepoint("replace_case_item", || {
+            let local: Option<Option<i64>> = self
+                .conn
+                .query_row("SELECT evidence_id FROM evidence_case_items WHERE case_id = ?1 AND position = ?2", params![case_id, position], |r| r.get(0))
+                .optional()?;
+            if !matches!(local, Some(Some(_))) {
+                return Ok(false);
+            }
+            if self.case_item_showing_file(keys, case_id, evidence_id)?.is_some_and(|p| p != position) {
+                return Ok(false);
+            }
+            Ok(self.conn.execute(
+                "UPDATE evidence_case_items SET evidence_id = ?1, shown_enc = ?2 WHERE case_id = ?3 AND position = ?4",
+                params![evidence_id, sealed(keys, case_id, position, shown), case_id, position],
+            )? == 1)
+        })
     }
 
     /// Adds proof `remote_evidence` of the paired device `remote_device` to case `case_id` at the end (plan 5.15: an

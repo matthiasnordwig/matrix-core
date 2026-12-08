@@ -1,11 +1,12 @@
 //! CRUD for `evidence_cases` (schema_v92) as far as the purchase ledger needs it (`handbuch/kauf.md`): a case by its
-//! UUID with its paid fields, all cases, saving the paid fields. The title is sealed with the fixed evidence key; the
-//! paid fields stay open (the receipt is Apple's signed JWS, checked again wherever it is used). Items, reports, listing:
-//! `evidence_case_items.rs`.
+//! UUID with its paid fields, all cases, saving the paid fields; the author's note (schema_v93). Title and note are
+//! sealed with the fixed evidence key; the paid fields stay open (the receipt is Apple's signed JWS, checked again
+//! wherever it is used). Items, reports, listing: `evidence_case_items.rs`.
 
 use rusqlite::{params, OptionalExtension};
 
-use super::models::CasePaidRow;
+use super::evidence::err;
+use super::models::{CaseNote, CasePaidRow};
 use super::{Database, Result};
 use crate::evidence::keys::EvidenceKeys;
 
@@ -94,4 +95,33 @@ impl Database {
             Ok(true)
         })
     }
+
+    /// The author's note of case `uuid` (empty without one); `None` if there is no such case.
+    pub fn case_note(&self, keys: &EvidenceKeys, uuid: &str) -> Result<Option<CaseNote>> {
+        let raw: Option<(i64, Option<String>, Option<i64>)> = self
+            .conn
+            .query_row("SELECT id, note_enc, note_at FROM evidence_cases WHERE uuid = ?1", [uuid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?;
+        let Some((id, enc, at)) = raw else { return Ok(None) };
+        let Some(stored) = enc else { return Ok(Some(CaseNote::default())) };
+        let (version, value) = stored.split_once(':').ok_or_else(|| err("case note without key version"))?;
+        let version = version.parse().map_err(|_| err("case note without key version"))?;
+        let text = keys.open(version, "evidence_cases", "note_enc", id, value).map_err(err)?;
+        Ok(Some(CaseNote { text, at }))
+    }
+
+    /// Sets the note of case `uuid`, changed at `at` (ms); an empty `text` removes it (and its time). `false` if
+    /// there is no such case.
+    pub fn set_case_note(&self, keys: &EvidenceKeys, uuid: &str, text: &str, at: i64) -> Result<bool> {
+        let Some(id) = self.case_id(uuid)? else { return Ok(false) };
+        let (enc, at) = if text.is_empty() {
+            (None, None)
+        } else {
+            let (version, enc) = keys.seal("evidence_cases", "note_enc", id, text);
+            (Some(format!("{version}:{enc}")), Some(at))
+        };
+        self.conn.execute("UPDATE evidence_cases SET note_enc = ?1, note_at = ?2 WHERE id = ?3", params![enc, at, id])?;
+        Ok(true)
+    }
+
 }

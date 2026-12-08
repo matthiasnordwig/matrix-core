@@ -1,10 +1,10 @@
-//! Tests for `evidence.rs`, `evidence_rounds.rs`, `evidence_cases.rs`, `evidence_case_items.rs` (schema_v92): the migration from v91 keeps every
+//! Tests for `evidence.rs`, `evidence_rounds.rs`, `evidence_cases.rs`, `evidence_case_items.rs` (schema_v92/v93): the migration from v91 keeps every
 //! table and adds the five; a proof outlives its document and collection (never a cascade from elsewhere); what is
 //! stored reads back exactly (property, also the leaves), sealed values open only in their own row and column and with
 //! their key version; one open version per file; a round marks its rows sent, `complete` stamped; the 48-h second
 //! round picks only rows whose one round still waits; a file read again (`replace_document_by`) keeps its proofs, and only rows of its content now stand for it and it gets a row of its own also when the bytes have one elsewhere (property over changes, A → B → A, the same content elsewhere); deleting a proof is refused while a case shows it; case items keep
-//! their order and open only in place, versions follow the chain both ways; the ledger's
-//! refunded transactions only grow.
+//! their order and open only in place, the copy of a missing file takes its item's place (v93: the note is sealed in
+//! its case, empty removes it), versions follow the chain both ways; the ledger's refunded transactions only grow.
 
 use std::collections::BTreeMap;
 
@@ -535,4 +535,65 @@ fn a_case_takes_the_same_file_once_also_from_a_copy_noted_later() {
     assert_eq!(db.add_case_item(&k, case, copy, "{}", false).unwrap(), None, "the same file, noted a pass later");
     assert_eq!(db.add_case_item(&k, case, elsewhere, "{}", false).unwrap(), Some(1), "same bytes at another path");
     assert_eq!(db.add_case_item(&k, case, other_device, "{}", false).unwrap(), Some(2), "same bytes on another device");
+}
+
+#[test]
+fn the_copy_of_a_missing_file_takes_its_place_once() {
+    // AP8: a case showed a file through the row of a document deleted since; the same file added again was refused as
+    // „already in this case“. Now the item that shows it is named, and the new row takes its place (position, „hash
+    // only“ kept) — never when another item shows that file.
+    let db = Database::open_in_memory().unwrap();
+    let k = keys();
+    let mut rng = Rng(23);
+    let first = new(&mut rng, None, None);
+    let mut later = first.clone();
+    later.row.record.rest.seen_at += 1;
+    let (a, b) = (db.add_evidence(&k, &first).unwrap().unwrap(), new(&mut rng, None, None));
+    let b = db.add_evidence(&k, &b).unwrap().unwrap();
+    let copy = db.add_evidence(&k, &later).unwrap().unwrap();
+    let case = db.create_evidence_case(&k, "u-10", "Copy", 1).unwrap();
+    assert_eq!(db.add_case_item(&k, case, b, "{\"name\":\"b\"}", false).unwrap(), Some(0));
+    assert_eq!(db.add_case_item(&k, case, a, "{\"name\":\"a\"}", true).unwrap(), Some(1));
+    assert_eq!(db.case_item_showing_file(&k, case, copy).unwrap(), Some(1), "the same file through another row");
+    assert_eq!(db.case_item_showing_file(&k, case, b).unwrap(), Some(0));
+    assert!(!db.replace_case_item(&k, case, 0, copy, "{}").unwrap(), "item 1 shows that file already");
+    assert!(!db.replace_case_item(&k, case, 7, copy, "{}").unwrap(), "no item there");
+    assert!(db.replace_case_item(&k, case, 1, copy, "{\"name\":\"a2\"}").unwrap());
+    let items = db.case_items(&k, case).unwrap();
+    assert_eq!(items.iter().map(|i| (i.position, i.evidence_id, i.shown.as_str(), i.hash_only)).collect::<Vec<_>>(),
+        vec![(0, Some(b), "{\"name\":\"b\"}", false), (1, Some(copy), "{\"name\":\"a2\"}", true)]);
+    assert!(db.delete_evidence(a).unwrap(), "the old row is in no case any more");
+    // an item of another device has no row here to replace
+    assert_eq!(db.add_remote_case_item(&k, case, "dev-b", 5, "{}").unwrap(), Some(2));
+    assert!(!db.replace_case_item(&k, case, 2, b, "{}").unwrap());
+}
+
+#[test]
+fn the_note_is_sealed_in_its_case_and_empty_removes_it() {
+    let db = Database::open_in_memory().unwrap();
+    let k = keys();
+    db.create_evidence_case(&k, "u-11", "Note", 1).unwrap();
+    db.create_evidence_case(&k, "u-12", "Other", 1).unwrap();
+    assert_eq!(db.case_note(&k, "u-11").unwrap(), Some(CaseNote::default()));
+    assert_eq!(db.case_note(&k, "nope").unwrap(), None);
+    assert!(!db.set_case_note(&k, "nope", "x", 1).unwrap());
+    assert!(db.set_case_note(&k, "u-11", "Zeuge: Nachbar, 14 Uhr\nzweite Zeile", 1_765_000_000_000).unwrap());
+    assert_eq!(db.case_note(&k, "u-11").unwrap().unwrap(), CaseNote { text: "Zeuge: Nachbar, 14 Uhr\nzweite Zeile".into(), at: Some(1_765_000_000_000) });
+    let stored: String = db.conn.query_row("SELECT note_enc FROM evidence_cases WHERE uuid = 'u-11'", [], |r| r.get(0)).unwrap();
+    assert!(!stored.contains("Zeuge") && stored.starts_with("1:"), "sealed, with its key version");
+    // moved to another case it does not open
+    db.conn.execute("UPDATE evidence_cases SET note_enc = (SELECT note_enc FROM evidence_cases WHERE uuid = 'u-11') WHERE uuid = 'u-12'", []).unwrap();
+    assert!(db.case_note(&k, "u-12").is_err());
+    assert!(db.set_case_note(&k, "u-11", "", 2).unwrap());
+    assert_eq!(db.case_note(&k, "u-11").unwrap(), Some(CaseNote::default()), "empty = no note, no time");
+}
+
+#[test]
+fn migration_to_v93_keeps_the_cases() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    Database::migrate_until(&mut conn, 92).unwrap();
+    conn.execute("INSERT INTO evidence_cases (uuid, title_enc, created_at, key_gen) VALUES ('u', 'x', 1, 1)", []).unwrap();
+    Database::migrate_until(&mut conn, 93).unwrap();
+    let (n, note): (i64, Option<String>) = conn.query_row("SELECT COUNT(*), MAX(note_enc) FROM evidence_cases", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!((n, note), (1, None));
 }

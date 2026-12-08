@@ -290,6 +290,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("schema_v90.sql"),
     include_str!("schema_v91.sql"),
     include_str!("schema_v92.sql"),
+    include_str!("schema_v93.sql"),
 ];
 
 /// The embedded database handle. Repository methods are implemented across the
