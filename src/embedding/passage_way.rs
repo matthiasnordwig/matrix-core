@@ -17,10 +17,11 @@
 //!   length from which it takes passages (cosine to the CPU ≥ `compute::SAME_VECTORS`, the bound
 //!   paired devices must meet too); shorter passages stay on the CPU. Each graphics run has a time
 //!   limit from the CPU's time for the same input (`compute::graphics_limits`,
-//!   `graphics_way::run_within`). An adapter that fails to load or run counts as not winning, and
-//!   the result is kept (services `compute_choice.rs`), so a card too small for the longest input
-//!   is not measured again at every load; only a CPU error while measuring leaves this load on the
-//!   CPU unkept. The CPU side runs in a session of its own (loaded for the measurement, dropped
+//!   `graphics_way::run_within`). An adapter that fails to load or run counts as not winning in
+//!   this measurement, which then is not `clean`: services `compute_choice.rs` keeps it only for the
+//!   running program and counts the failed start (the CPU stays after `FAILURES_TO_KEEP_CPU`), so a
+//!   card short of memory for a moment is not shut out for good, nor measured at every load. A CPU
+//!   error while measuring leaves this load on the CPU, unkept. The CPU side runs in a session of its own (loaded for the measurement, dropped
 //!   after it with the memory of the longest input): questions keep the shared session; passages
 //!   wait on this embedder's lock.
 //! - **A failure holds only until the next load**, as for the image encoder (`vision_way.rs`): a
@@ -62,11 +63,12 @@ pub struct PassageEmbedder {
 }
 
 /// What a measurement found: the adapter with its start length and loaded session (`None`: the
-/// CPU) and the reason (log). Kept by the caller: an adapter that failed to load or run counts as
-/// not winning, so a card too small for the longest input is not measured again at every load.
+/// CPU), the reason (log), and `clean`: no adapter failed to load or run (an adapter that failed
+/// counts as not winning here; whether such a result is kept is the caller's, `WayEvent::Chosen`).
 pub(crate) struct Walked<G> {
     pub chosen: Option<(u32, usize, G)>,
     pub reason: String,
+    pub clean: bool,
 }
 
 /// The measurement over `lengths` (longest first) for `adapters` (index, name). `cpu(n)`: the
@@ -90,10 +92,11 @@ pub(crate) fn walk<G>(
             Err(e) => notes.push(format!("adapter {a} ({name}): load failed: {e}")),
         }
     }
+    let mut clean = notes.is_empty();
     if loaded.is_empty() {
         // Nothing to compare with: the CPU does not run.
         let none = if notes.is_empty() { "no graphics adapter to try".to_string() } else { notes.join("; ") };
-        return Ok(Walked { chosen: None, reason: none });
+        return Ok(Walked { chosen: None, reason: none, clean });
     }
     let warm = bottom.saturating_sub(1).max(1);
     cpu(warm)?;
@@ -104,7 +107,10 @@ pub(crate) fn walk<G>(
         match graphics(&g, warm, first_limit) {
             Ok(Some(_)) => walking.push((a, g)),
             Ok(None) => notes.push(format!("adapter {a} ({name}): first run over {first_limit:.0} ms, stopped")),
-            Err(e) => notes.push(format!("adapter {a} ({name}): run failed: {e}")),
+            Err(e) => {
+                notes.push(format!("adapter {a} ({name}): run failed: {e}"));
+                clean = false;
+            }
         }
     }
     let mut stopped: Vec<(u32, G)> = Vec::new();
@@ -121,6 +127,7 @@ pub(crate) fn walk<G>(
                 Ok(None) => GraphicsTry { adapter: a, ms: Some(limit), cosine: None },
                 Err(e) => {
                     notes.push(format!("adapter {a}: run failed at {n} tokens: {e}"));
+                    clean = false;
                     GraphicsTry { adapter: a, ms: None, cosine: None }
                 }
             };
@@ -139,7 +146,7 @@ pub(crate) fn walk<G>(
         reason.push_str(&n);
     }
     let chosen = choice.and_then(|(a, from)| walking.into_iter().chain(stopped).find(|(i, _)| *i == a).map(|(_, g)| (a, from, g)));
-    Ok(Walked { chosen, reason })
+    Ok(Walked { chosen, reason, clean })
 }
 
 fn same_length_cosine(a: &[f32], b: &[f32]) -> f32 {
@@ -257,7 +264,7 @@ impl PassageEmbedder {
                 let from_tokens = w.chosen.as_ref().map_or(0, |c| c.1);
                 let adapter = w.chosen.as_ref().map(|c| c.0);
                 state.graphics = w.chosen.map(|(adapter, from_tokens, embedder)| Graphics { adapter, from_tokens, embedder });
-                WayEvent::Chosen { adapter, from_tokens, reason: w.reason, clean: true }
+                WayEvent::Chosen { adapter, from_tokens, reason: w.reason, clean: w.clean }
             }
             Err(e) => WayEvent::Chosen { adapter: None, from_tokens: 0, reason: format!("measuring failed on the CPU: {e}"), clean: false },
         };
