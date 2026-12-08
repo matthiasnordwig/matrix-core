@@ -3,7 +3,8 @@
 //! the time noted aside) in several collections is one row each document links to, also when added later or after its
 //! document was deleted; a copy elsewhere (other path, device or metadata) gets its own; a row goes only with „Delete
 //! proof“ or, open, with its last link (property over any order of additions, changes, deletions, rounds and cases);
-//! carrying a collection names its own document; a received row takes a document only while none links it.
+//! carrying a collection names its own document; a received row is linked to each document it arrives for; a row a
+//! case shows stays when its document's content changes before it went out.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -149,21 +150,42 @@ fn a_document_linked_to_a_row_is_no_candidate_and_one_without_is() {
 }
 
 #[test]
-fn a_received_row_takes_a_document_only_while_none_links_it() {
+fn a_received_row_is_linked_to_each_document_it_arrives_for() {
     let db = Database::open_in_memory().unwrap();
     let k = keys();
     let mut rng = Rng(33);
-    let ctx = context(&db, "c");
-    let (a, b) = (document(&db, ctx, "x.pdf"), document(&db, ctx, "y.pdf"));
+    let (c1, c2) = (context(&db, "c"), context(&db, "d"));
+    let (a, b) = (document(&db, c1, "x.pdf"), document(&db, c2, "x.pdf"));
     let row = attrappe::row(&mut rng);
-    let received = |doc| ReceivedEvidence { row: &row, document_id: Some(doc), context_id: Some(ctx), why: "new", seen_at: 1 };
-    let (id, new) = db.receive_evidence(&k, &received(a)).unwrap();
+    let received = |doc, ctx| ReceivedEvidence { row: &row, document_id: Some(doc), context_id: Some(ctx), why: "new", seen_at: 1 };
+    let (id, new) = db.receive_evidence(&k, &received(a, c1)).unwrap();
     assert!(new);
-    assert_eq!(db.receive_evidence(&k, &received(b)).unwrap(), (id, false));
-    assert_eq!(db.evidence_documents_of(id).unwrap(), vec![a], "restoring the backup again moves nothing");
+    // the same bundle into a second collection: the same row, linked there too
+    assert_eq!(db.receive_evidence(&k, &received(b, c2)).unwrap(), (id, false));
+    assert_eq!(db.evidence_documents_of(id).unwrap(), vec![a, b]);
+    // restoring again changes nothing
+    db.receive_evidence(&k, &received(a, c1)).unwrap();
+    assert_eq!(db.evidence_documents_of(id).unwrap(), vec![a, b]);
     db.delete_document(a).unwrap();
-    db.receive_evidence(&k, &received(b)).unwrap();
     assert_eq!(db.evidence_documents_of(id).unwrap(), vec![b]);
+}
+
+#[test]
+fn an_open_row_a_case_shows_stays_when_the_content_changes() {
+    let db = Database::open_in_memory().unwrap();
+    let k = keys();
+    let mut rng = Rng(34);
+    let base = attrappe::record(&mut rng);
+    let ctx = context(&db, "c");
+    let d = document(&db, ctx, "x.pdf");
+    let first = db.add_evidence(&k, &noted(&mut rng, file(&base, 0, 1), d, ctx)).unwrap().unwrap();
+    let case = db.create_evidence_case(&k, "u-1", "Case", 1).unwrap();
+    db.add_case_item(&k, case, first, "{}", false).unwrap();
+    let second = db.add_evidence(&k, &noted(&mut rng, file(&base, 4, 2), d, ctx)).unwrap().unwrap();
+    let kept = db.evidence_info(first).unwrap().expect("the case's row stays");
+    assert_eq!((kept.state.as_str(), kept.superseded_by), ("open", Some(second)));
+    assert_eq!(rows_of(&db, d).len(), 2, "both versions belong to the document");
+    assert!(db.open_evidence(10).unwrap().contains(&first), "stamped like any other");
 }
 
 /// One step of the property: an action on the documents of three collections.
@@ -231,9 +253,11 @@ proptest! {
         let mut docs: Vec<(i64, i64, Option<u8>)> = Vec::new();
         // every file a document held (the same bytes at another path keep the earlier row: one row per content)
         let mut held: BTreeMap<i64, BTreeSet<u8>> = BTreeMap::new();
-        let mut in_case: BTreeSet<i64> = BTreeSet::new();
         for (n, s) in steps.into_iter().enumerate() {
             let seen = 1000 + n as i64;
+            // the rows the case shows (it takes the same file once: a second row of it may not go in)
+            let in_case: BTreeSet<i64> = db.conn.prepare("SELECT evidence_id FROM evidence_case_items").unwrap()
+                .query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
             let before = snapshot(&db);
             let mut noted_now: Option<(i64, u8)> = None;
             match s.clone() {
@@ -281,7 +305,6 @@ proptest! {
                         let sha = crate::evidence::fields::hex(&file(&base, f, 0).sha256);
                         if let Some(r) = db.evidence_of_document(d).unwrap().into_iter().find(|r| r.sha256 == sha) {
                             db.add_case_item(&k, case, r.id, "{}", false).unwrap();
-                            in_case.insert(r.id);
                         }
                     }
                 }
@@ -336,3 +359,4 @@ proptest! {
         }
     }
 }
+

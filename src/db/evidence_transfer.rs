@@ -64,7 +64,8 @@ impl Database {
     }
 
     /// The row of `e` (state `sent`; the caller's `update_round` marks it stamped). A row with the same file and
-    /// record is kept and only gets the document when no document links it. Returns its id and whether it is new.
+    /// record is kept and gets the document as well (one row per file: the same bundle in a second collection links
+    /// it there too). Returns its id and whether it is new.
     pub fn receive_evidence(&self, keys: &EvidenceKeys, e: &ReceivedEvidence) -> Result<(i64, bool)> {
         let record = &e.row.record;
         let sha = hex(&record.sha256);
@@ -78,12 +79,8 @@ impl Database {
                 .optional()?;
             if let Some(id) = known {
                 if let Some(doc) = e.document_id {
-                    let linked: bool =
-                        self.conn.query_row("SELECT EXISTS (SELECT 1 FROM evidence_documents WHERE evidence_id = ?1)", [id], |r| r.get(0))?;
-                    if !linked {
-                        self.conn.execute("INSERT INTO evidence_documents (evidence_id, document_id) VALUES (?1, ?2)", params![id, doc])?;
-                        self.conn.execute("UPDATE evidence SET context_id = COALESCE(context_id, ?1) WHERE id = ?2", params![e.context_id, id])?;
-                    }
+                    self.conn.execute("INSERT OR IGNORE INTO evidence_documents (evidence_id, document_id) VALUES (?1, ?2)", params![id, doc])?;
+                    self.conn.execute("UPDATE evidence SET context_id = COALESCE(context_id, ?1) WHERE id = ?2", params![e.context_id, id])?;
                 }
                 return Ok((id, false));
             }

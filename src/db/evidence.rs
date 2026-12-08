@@ -271,14 +271,16 @@ impl Database {
         })
     }
 
-    /// Unlinks document `doc` from its open versions other than content `sha` (in no round and no case) and deletes
-    /// those no other document links to; an older version pointing to a deleted one loses the pointer, the caller
-    /// points it to the newest.
+    /// Unlinks document `doc` from its open versions other than content `sha` (in no round) and deletes those no other
+    /// document links to; an older version pointing to a deleted one loses the pointer, the caller points it to the
+    /// newest. A row a case shows is spared (a case may take a file's row before it went out): it stays a version of
+    /// the document and is stamped like any other.
     fn drop_open_versions(&self, doc: i64, sha: &str) -> Result<()> {
         let open: Vec<i64> = {
             let mut stmt = self.conn.prepare(
                 "SELECT e.id FROM evidence e JOIN evidence_documents d ON d.evidence_id = e.id
-                 WHERE d.document_id = ?1 AND e.state = 'open' AND e.sha256 <> ?2",
+                 WHERE d.document_id = ?1 AND e.state = 'open' AND e.sha256 <> ?2
+                   AND NOT EXISTS (SELECT 1 FROM evidence_case_items i WHERE i.evidence_id = e.id)",
             )?;
             let rows = stmt.query_map(params![doc, sha], |r| r.get(0))?;
             rows.collect::<rusqlite::Result<_>>()?
