@@ -105,7 +105,7 @@ impl Database {
     /// Links document `doc` to row `id` of content `sha`, as for a new row: the document's open versions of another
     /// content go, its other versions point to this one. `false` if it was linked already.
     fn link_document(&self, id: i64, doc: i64, sha: &str) -> Result<bool> {
-        // open rows are in no round and no case: replaced, not kept
+        // open rows in no round and no case are replaced, not kept (`drop_open_versions`)
         self.drop_open_versions(doc, sha)?;
         let new = self.conn.execute("INSERT OR IGNORE INTO evidence_documents (evidence_id, document_id) VALUES (?1, ?2)", params![id, doc])? == 1;
         self.supersede(id, doc, sha)?;

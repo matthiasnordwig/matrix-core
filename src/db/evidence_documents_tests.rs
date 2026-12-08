@@ -3,8 +3,9 @@
 //! the time noted aside) in several collections is one row each document links to, also when added later or after its
 //! document was deleted; a copy elsewhere (other path, device or metadata) gets its own; a row goes only with „Delete
 //! proof“ or, open, with its last link (property over any order of additions, changes, deletions, rounds and cases);
-//! carrying a collection names its own document; a received row is linked to each document it arrives for; a row a
-//! case shows stays when its document's content changes before it went out.
+//! carrying a collection names its own document; a bundle links a received row to each document it arrives for, a
+//! restored backup leaves the links as they are (its document is found by the checksum alone); a row a case shows
+//! stays when its document's content changes before it went out.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -150,24 +151,57 @@ fn a_document_linked_to_a_row_is_no_candidate_and_one_without_is() {
 }
 
 #[test]
-fn a_received_row_is_linked_to_each_document_it_arrives_for() {
+fn a_bundle_links_a_known_row_to_each_document_it_arrives_for() {
     let db = Database::open_in_memory().unwrap();
     let k = keys();
     let mut rng = Rng(33);
     let (c1, c2) = (context(&db, "c"), context(&db, "d"));
     let (a, b) = (document(&db, c1, "x.pdf"), document(&db, c2, "x.pdf"));
     let row = attrappe::row(&mut rng);
-    let received = |doc, ctx| ReceivedEvidence { row: &row, document_id: Some(doc), context_id: Some(ctx), why: "new", seen_at: 1 };
+    let received = |doc, ctx| ReceivedEvidence { row: &row, document_id: Some(doc), context_id: Some(ctx), why: "new", seen_at: 1, link_known: true };
     let (id, new) = db.receive_evidence(&k, &received(a, c1)).unwrap();
     assert!(new);
     // the same bundle into a second collection: the same row, linked there too
     assert_eq!(db.receive_evidence(&k, &received(b, c2)).unwrap(), (id, false));
     assert_eq!(db.evidence_documents_of(id).unwrap(), vec![a, b]);
-    // restoring again changes nothing
     db.receive_evidence(&k, &received(a, c1)).unwrap();
-    assert_eq!(db.evidence_documents_of(id).unwrap(), vec![a, b]);
-    db.delete_document(a).unwrap();
-    assert_eq!(db.evidence_documents_of(id).unwrap(), vec![b]);
+    assert_eq!(db.evidence_documents_of(id).unwrap(), vec![a, b], "taking it again changes nothing");
+}
+
+/// Fable: a restored backup finds the document by the checksum alone, the first with these bytes at any path. The
+/// copy's row must not go to the other document (it would show the copy's later date and path there).
+#[test]
+fn a_restored_backup_leaves_the_links_as_they_are() {
+    let db = Database::open_in_memory().unwrap();
+    let k = keys();
+    let mut rng = Rng(35);
+    let base = attrappe::record(&mut rng);
+    let ctx = context(&db, "c");
+    let place = |name: &str, path: &str| {
+        let d = document(&db, ctx, name);
+        let sha = crate::evidence::fields::hex(&base.sha256);
+        let f = SourceFile { document_id: d, context_id: ctx, path: path.into(), byte_size: 3, mtime_ns: 1, sha256: sha, missing_since: None };
+        db.record_source_file(&f, false).unwrap();
+        d
+    };
+    let (five, nine) = (place("f.pdf", "/a/f.pdf"), place("f.pdf", "/b/f.pdf"));
+    let at = |path: &str, seen| {
+        let mut r = file(&base, 0, seen);
+        r.path = path.into();
+        r
+    };
+    let r1 = db.add_evidence(&k, &noted(&mut rng, at("/a/f.pdf", 1), five, ctx)).unwrap().unwrap();
+    let r2 = db.add_evidence(&k, &noted(&mut rng, at("/b/f.pdf", 2), nine, ctx)).unwrap().unwrap();
+    sent(&db, &k, &[r1, r2], 1);
+    // restore: each row, its document found by the checksum (as `backup.rs` does)
+    for id in [r1, r2] {
+        let row = db.evidence_row(&k, id).unwrap();
+        let (doc, c) = db.document_by_file_sha(&crate::evidence::fields::hex(&row.record.sha256)).unwrap().unwrap();
+        assert_eq!(doc, five, "the first document with these bytes");
+        let got = db.receive_evidence(&k, &ReceivedEvidence { row: &row, document_id: Some(doc), context_id: Some(c), why: "new", seen_at: 1, link_known: false });
+        assert_eq!(got.unwrap(), (id, false));
+    }
+    assert_eq!((db.evidence_documents_of(r1).unwrap(), db.evidence_documents_of(r2).unwrap()), (vec![five], vec![nine]));
 }
 
 #[test]

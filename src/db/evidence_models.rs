@@ -195,4 +195,8 @@ pub struct ReceivedEvidence<'a> {
     /// existing | new | changed | capture (checked by the caller)
     pub why: &'a str,
     pub seen_at: i64,
+    /// A row known here is linked to `document_id` as well (a collection's bundle: the same file in that collection);
+    /// otherwise only while no document links it (a restored backup finds its document by the checksum alone, which
+    /// may be a copy at another path).
+    pub link_known: bool,
 }

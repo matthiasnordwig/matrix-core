@@ -65,7 +65,7 @@ proptest! {
         let (db, k) = (Database::open_in_memory().unwrap(), keys());
         let row = attrappe::row(&mut Rng(seed));
         let ctx = context(&db);
-        let e = ReceivedEvidence { row: &row, document_id: None, context_id: Some(ctx), why: "existing", seen_at: 7 };
+        let e = ReceivedEvidence { row: &row, document_id: None, context_id: Some(ctx), why: "existing", seen_at: 7, link_known: false };
         let (id, new) = db.receive_evidence(&k, &e).unwrap();
         prop_assert!(new);
         prop_assert_eq!(db.receive_evidence(&k, &e).unwrap(), (id, false));
@@ -83,7 +83,7 @@ proptest! {
 }
 
 #[test]
-fn a_known_row_gets_the_document_it_arrives_for() {
+fn a_known_row_only_gets_a_document_it_lacked() {
     let (db, k) = (Database::open_in_memory().unwrap(), keys());
     let ctx = context(&db);
     let doc = db
@@ -91,8 +91,8 @@ fn a_known_row_gets_the_document_it_arrives_for() {
         .unwrap()
         .id;
     let row = attrappe::row(&mut Rng(5));
-    let (id, _) = db.receive_evidence(&k, &ReceivedEvidence { row: &row, document_id: None, context_id: None, why: "new", seen_at: 1 }).unwrap();
-    db.receive_evidence(&k, &ReceivedEvidence { row: &row, document_id: Some(doc), context_id: Some(ctx), why: "new", seen_at: 1 }).unwrap();
+    let (id, _) = db.receive_evidence(&k, &ReceivedEvidence { row: &row, document_id: None, context_id: None, why: "new", seen_at: 1, link_known: false }).unwrap();
+    db.receive_evidence(&k, &ReceivedEvidence { row: &row, document_id: Some(doc), context_id: Some(ctx), why: "new", seen_at: 1, link_known: false }).unwrap();
     let info = db.evidence_info(id).unwrap().unwrap();
     assert_eq!((info.document_id, info.context_id), (Some(doc), Some(ctx)));
 }
