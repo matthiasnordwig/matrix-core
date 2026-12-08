@@ -1,10 +1,13 @@
 //! CRUD for `evidence` (schema_v92): one row per stamped version of a file, its record and nonces sealed with the
-//! fixed evidence key (`evidence/keys.rs`, `evidence/stored.rs`). Rounds and their paths: `evidence_rounds.rs`.
+//! fixed evidence key (`evidence/keys.rs`, `evidence/stored.rs`), linked to every document that holds the file
+//! (`evidence_documents`, schema_v94). Rounds and their paths: `evidence_rounds.rs`.
 //!
-//! Invariants: the same file version with the same record is one row (`UNIQUE (sha256, meta_sha256)`); a file has at
-//! most one *open* version — a newer one replaces it while nothing was sent (plan 5.2 „ständig geänderte Dateien“);
-//! a version that was sent or stamped stays and points to the newer one (`superseded_by`). Nothing here deletes a sent
-//! or stamped row.
+//! Invariants: the same file version with the same record is one row (`UNIQUE (sha256, meta_sha256)`), and the same
+//! file in several collections (bytes, path, device, place, rest; only the time noted aside, `Record::same_file`) is
+//! one row each of their documents links to; a document has at most one *open* version — a newer one replaces it
+//! while nothing was sent (plan 5.2 „ständig geänderte Dateien“), an open row goes with its last link; a version that
+//! was sent or stamped stays and points to the newer one (`superseded_by`). Nothing here deletes a sent or stamped row
+//! but „Delete proof“ ([`Database::delete_evidence`]); deleting a document only drops its links.
 
 use rusqlite::{params, OptionalExtension};
 
@@ -18,8 +21,11 @@ pub(super) fn err(e: impl std::fmt::Display) -> CoreError {
     CoreError::Evidence(e.to_string())
 }
 
-pub(super) const INFO_COLUMNS: &str =
-    "id, sha256, byte_size, device_id, document_id, context_id, superseded_by, why, seen_at, state";
+/// The open columns of `evidence e`; `document_id` is the earliest document linked (callers listing a document's rows
+/// put that document in its place).
+pub(super) const INFO_COLUMNS: &str = "e.id, e.sha256, e.byte_size, e.device_id,
+    (SELECT MIN(l.document_id) FROM evidence_documents l WHERE l.evidence_id = e.id), e.context_id, e.superseded_by,
+    e.why, e.seen_at, e.state";
 
 pub(super) fn info(r: &rusqlite::Row) -> rusqlite::Result<EvidenceInfo> {
     Ok(EvidenceInfo {
@@ -37,9 +43,12 @@ pub(super) fn info(r: &rusqlite::Row) -> rusqlite::Result<EvidenceInfo> {
 }
 
 impl Database {
-    /// Stores a file version to stamp (state `open`). `None` when the same version with the same record is already
-    /// there. An open version of the same document with another content is replaced; sent or stamped versions of it
-    /// point to the new one.
+    /// Stores a file version to stamp (state `open`) for its document. `None` when the same version with the same
+    /// record is already there, or for a document the same file noted at another time ([`Self::evidence_same_file`]:
+    /// in another collection, or before the document was deleted and read again): the document is linked to that row,
+    /// so it has the earlier proof and every collection holding the file points to one row. An open version of the
+    /// same document with another content goes (with its last link); sent or stamped versions of it point to the new
+    /// one.
     pub fn add_evidence(&self, keys: &EvidenceKeys, e: &NewEvidence) -> Result<Option<i64>> {
         let record = &e.row.record;
         let sha = hex(&record.sha256);
@@ -51,23 +60,27 @@ impl Database {
                 .conn
                 .query_row("SELECT id FROM evidence WHERE sha256 = ?1 AND meta_sha256 = ?2", params![sha, meta], |r| r.get(0))
                 .optional()?;
-            if known.is_some() {
+            if let Some(id) = known {
+                if let Some(doc) = e.document_id {
+                    self.link_document(id, doc, &sha)?;
+                }
                 return Ok(None);
             }
             if let Some(doc) = e.document_id {
-                // open rows are in no round and no case: replaced, not kept
-                self.drop_open_versions(doc, &sha)?;
+                if let Some(id) = self.evidence_same_file(keys, record)? {
+                    self.link_document(id, doc, &sha)?;
+                    return Ok(None);
+                }
             }
             self.conn.execute(
-                "INSERT INTO evidence (sha256, byte_size, meta_sha256, meta_enc, nonces_enc, device_id, document_id,
+                "INSERT INTO evidence (sha256, byte_size, meta_sha256, meta_enc, nonces_enc, device_id,
                      context_id, root_id, why, seen_at, state, key_gen)
-                 VALUES (?1, ?2, ?3, '', '', ?4, ?5, ?6, ?7, ?8, ?9, 'open', ?10)",
+                 VALUES (?1, ?2, ?3, '', '', ?4, ?5, ?6, ?7, ?8, 'open', ?9)",
                 params![
                     sha,
                     record.rest.size as i64,
                     meta,
                     record.device.device_id,
-                    e.document_id,
                     e.context_id,
                     e.root_id,
                     e.why.as_str(),
@@ -83,21 +96,66 @@ impl Database {
                 params![meta_enc, nonces_enc, version, id],
             )?;
             if let Some(doc) = e.document_id {
-                self.conn.execute(
-                    "UPDATE evidence SET superseded_by = ?1
-                     WHERE document_id = ?2 AND id <> ?1 AND sha256 <> ?3 AND superseded_by IS NULL",
-                    params![id, doc, sha],
-                )?;
+                self.link_document(id, doc, &sha)?;
             }
             Ok(Some(id))
         })
+    }
+
+    /// Links document `doc` to row `id` of content `sha`, as for a new row: the document's open versions of another
+    /// content go, its other versions point to this one. `false` if it was linked already.
+    fn link_document(&self, id: i64, doc: i64, sha: &str) -> Result<bool> {
+        // open rows are in no round and no case: replaced, not kept
+        self.drop_open_versions(doc, sha)?;
+        let new = self.conn.execute("INSERT OR IGNORE INTO evidence_documents (evidence_id, document_id) VALUES (?1, ?2)", params![id, doc])? == 1;
+        self.supersede(id, doc, sha)?;
+        Ok(new)
+    }
+
+    /// The versions of document `doc` with another content than `sha` and no newer one point to row `id`; never one
+    /// `id` itself leads to (a document changed back to a content it had shares that content's earlier row: its later
+    /// version stays the end of the chain, no circle).
+    fn supersede(&self, id: i64, doc: i64, sha: &str) -> Result<()> {
+        self.conn.execute(
+            "WITH RECURSIVE later(id) AS (
+                 SELECT superseded_by FROM evidence WHERE id = ?1 AND superseded_by IS NOT NULL
+                 UNION SELECT e.superseded_by FROM evidence e JOIN later l ON e.id = l.id WHERE e.superseded_by IS NOT NULL)
+             UPDATE evidence SET superseded_by = ?1
+             WHERE id IN (SELECT evidence_id FROM evidence_documents WHERE document_id = ?2)
+               AND id <> ?1 AND sha256 <> ?3 AND superseded_by IS NULL AND id NOT IN (SELECT id FROM later)",
+            params![id, doc, sha],
+        )?;
+        Ok(())
+    }
+
+    /// The row of the same file as `record` ([`crate::evidence::fields::Record::same_file`]: bytes, path, device,
+    /// place, rest; the time noted aside), the earliest if there are several; rows that do not open are passed over.
+    pub fn evidence_same_file(&self, keys: &EvidenceKeys, record: &crate::evidence::fields::Record) -> Result<Option<i64>> {
+        let ids: Vec<i64> = {
+            let mut stmt = self.conn.prepare("SELECT id FROM evidence WHERE sha256 = ?1 AND device_id = ?2 ORDER BY id")?;
+            let rows = stmt.query_map(params![hex(&record.sha256), record.device.device_id], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        for id in ids {
+            if self.evidence_row(keys, id).is_ok_and(|row| row.record.same_file(record)) {
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The documents linked to row `id`, by id.
+    pub fn evidence_documents_of(&self, id: i64) -> Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare("SELECT document_id FROM evidence_documents WHERE evidence_id = ?1 ORDER BY document_id")?;
+        let docs = stmt.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()?;
+        Ok(docs)
     }
 
     /// The open columns of one row.
     pub fn evidence_info(&self, id: i64) -> Result<Option<EvidenceInfo>> {
         Ok(self
             .conn
-            .query_row(&format!("SELECT {INFO_COLUMNS} FROM evidence WHERE id = ?1"), [id], info)
+            .query_row(&format!("SELECT {INFO_COLUMNS} FROM evidence e WHERE e.id = ?1"), [id], info)
             .optional()?)
     }
 
@@ -134,9 +192,10 @@ impl Database {
 
     /// The versions stamped (or on their way) for a document, newest first.
     pub fn evidence_of_document(&self, document_id: i64) -> Result<Vec<EvidenceInfo>> {
-        let mut stmt = self.conn.prepare(&format!("SELECT {INFO_COLUMNS} FROM evidence WHERE document_id = ?1 ORDER BY id DESC"))?;
-        let rows = stmt.query_map([document_id], info)?.collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {INFO_COLUMNS} FROM evidence e JOIN evidence_documents d ON d.evidence_id = e.id WHERE d.document_id = ?1 ORDER BY e.id DESC"
+        ))?;
+        of_document(stmt.query_map([document_id], info)?, document_id)
     }
 
     /// The rows of the document `document_id` of the content it holds now, newest first. The content is the hash of
@@ -146,15 +205,16 @@ impl Database {
     /// time is not this file's (it gets its own row, [`Self::evidence_candidates`]).
     pub fn evidence_of_current(&self, document_id: i64) -> Result<Vec<EvidenceInfo>> {
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT {INFO_COLUMNS} FROM evidence WHERE document_id = ?1 AND sha256 IN (
+            "SELECT {INFO_COLUMNS} FROM evidence e JOIN evidence_documents d ON d.evidence_id = e.id
+             WHERE d.document_id = ?1 AND e.sha256 IN (
                  SELECT sha256 FROM source_files WHERE document_id = ?1 AND pending = 0
                  UNION ALL
-                 SELECT sha256 FROM (SELECT sha256 FROM evidence WHERE document_id = ?1 ORDER BY id DESC LIMIT 1)
+                 SELECT sha256 FROM (SELECT x.sha256 FROM evidence x JOIN evidence_documents y ON y.evidence_id = x.id
+                                      WHERE y.document_id = ?1 ORDER BY x.id DESC LIMIT 1)
                   WHERE NOT EXISTS (SELECT 1 FROM source_files WHERE document_id = ?1 AND pending = 0))
-             ORDER BY id DESC"
+             ORDER BY e.id DESC"
         ))?;
-        let rows = stmt.query_map([document_id], info)?.collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+        of_document(stmt.query_map([document_id], info)?, document_id)
     }
 
     /// When the bytes `sha256` were first noted as stock (`why = existing`, ms), if ever: a copy of them in a document
@@ -191,8 +251,8 @@ impl Database {
         Ok(c)
     }
 
-    /// Deletes a proof the user chose to delete. Refused while a case shows it; the version chain is relinked first
-    /// (a row pointing to it points to its successor).
+    /// Deletes a proof the user chose to delete, for every document linked to it (they hold the same file). Refused
+    /// while a case shows it; the version chain is relinked first (a row pointing to it points to its successor).
     pub fn delete_evidence(&self, id: i64) -> Result<bool> {
         self.in_savepoint("delete_evidence", || {
             let in_case: bool = self
@@ -211,40 +271,60 @@ impl Database {
         })
     }
 
-    /// Deletes the open versions of document `doc` other than content `sha` (in no round and no case); an older
-    /// version pointing to one loses the pointer, the caller points it to the newest.
+    /// Unlinks document `doc` from its open versions other than content `sha` (in no round and no case) and deletes
+    /// those no other document links to; an older version pointing to a deleted one loses the pointer, the caller
+    /// points it to the newest.
     fn drop_open_versions(&self, doc: i64, sha: &str) -> Result<()> {
-        const OPEN: &str = "SELECT id FROM evidence WHERE document_id = ?1 AND state = 'open' AND sha256 <> ?2";
-        self.conn.execute(&format!("UPDATE evidence SET superseded_by = NULL WHERE superseded_by IN ({OPEN})"), params![doc, sha])?;
-        self.conn.execute(&format!("DELETE FROM evidence WHERE id IN ({OPEN})"), params![doc, sha])?;
+        let open: Vec<i64> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT e.id FROM evidence e JOIN evidence_documents d ON d.evidence_id = e.id
+                 WHERE d.document_id = ?1 AND e.state = 'open' AND e.sha256 <> ?2",
+            )?;
+            let rows = stmt.query_map(params![doc, sha], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        for id in open {
+            self.conn.execute("DELETE FROM evidence_documents WHERE evidence_id = ?1 AND document_id = ?2", params![id, doc])?;
+            let linked: bool = self.conn.query_row("SELECT EXISTS (SELECT 1 FROM evidence_documents WHERE evidence_id = ?1)", [id], |r| r.get(0))?;
+            if !linked {
+                self.conn.execute("UPDATE evidence SET superseded_by = NULL WHERE superseded_by = ?1", [id])?;
+                self.conn.execute("DELETE FROM evidence WHERE id = ?1", [id])?;
+            }
+        }
         Ok(())
     }
 
     /// Hands the proofs of document `old` to `new`, the same file read again (`replace_document_by`, plan §4
-    /// „Löschen und Ändern“): with `new` already marked, its open older versions go and the others point to `new`'s
-    /// newest row, as [`Self::add_evidence`] does within one document; otherwise the next marking links them.
+    /// „Löschen und Ändern“): with `new` already marked, `old`'s open older versions go (with their last link) and the
+    /// others point to `new`'s newest row, as [`Self::add_evidence`] does within one document; otherwise the next
+    /// marking links them. Then `old`'s links become `new`'s (other documents linked to the same rows keep theirs).
     pub(super) fn hand_evidence_over(&self, old: i64, new: i64) -> Result<()> {
         let newest: Option<(i64, String)> = self
             .conn
-            .query_row("SELECT id, sha256 FROM evidence WHERE document_id = ?1 ORDER BY id DESC LIMIT 1", [new], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
+            .query_row(
+                "SELECT e.id, e.sha256 FROM evidence e JOIN evidence_documents d ON d.evidence_id = e.id
+                 WHERE d.document_id = ?1 ORDER BY e.id DESC LIMIT 1",
+                [new],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .optional()?;
         if let Some((id, sha)) = newest {
             self.drop_open_versions(old, &sha)?;
-            self.conn.execute(
-                "UPDATE evidence SET superseded_by = ?1 WHERE document_id = ?2 AND sha256 <> ?3 AND superseded_by IS NULL",
-                params![id, old, sha],
-            )?;
+            self.supersede(id, old, &sha)?;
         }
-        self.conn.execute("UPDATE evidence SET document_id = ?2 WHERE document_id = ?1", [old, new])?;
+        self.conn.execute(
+            "INSERT OR IGNORE INTO evidence_documents (evidence_id, document_id) SELECT evidence_id, ?2 FROM evidence_documents WHERE document_id = ?1",
+            [old, new],
+        )?;
+        self.conn.execute("DELETE FROM evidence_documents WHERE document_id = ?1", [old])?;
         Ok(())
     }
 
     /// Files present with a hash and no proof yet, at most `limit`: places of documents (finished reading, not missing)
-    /// whose document has no row of that content, and hashed files without reader whose content has no row at all. A
-    /// document gets its own row even when the same bytes were stamped elsewhere: a case and its report show the path,
-    /// device and place of the document's own row, never those of a copy in another collection (Fable on AP8).
+    /// whose document links no row of that content, and hashed files without reader whose content has no row at all.
+    /// A document never takes the row of a copy elsewhere (other path, device or place): a case and its report show
+    /// the path, device and place of the document's own row (Fable on AP8); the same file in another collection
+    /// shares its row (`enqueue` links it, [`Self::evidence_same_file`]).
     pub fn evidence_candidates(&self, limit: i64) -> Result<Vec<EvidenceCandidate>> {
         let mut stmt = self.conn.prepare(
             "SELECT document_id, context_id, root_id, path, sha256, byte_size FROM (
@@ -253,7 +333,9 @@ impl Database {
                  UNION ALL
                  SELECT NULL, h.context_id, h.root_id, h.path, h.sha256, h.byte_size, 1, h.id FROM hashed_files h
                  WHERE h.missing_since IS NULL AND h.sha256 <> '') c
-             WHERE NOT EXISTS (SELECT 1 FROM evidence e WHERE e.sha256 = c.sha256 AND (c.document_id IS NULL OR e.document_id = c.document_id))
+             WHERE NOT CASE WHEN c.document_id IS NULL THEN EXISTS (SELECT 1 FROM evidence e WHERE e.sha256 = c.sha256)
+                   ELSE EXISTS (SELECT 1 FROM evidence_documents l JOIN evidence e ON e.id = l.evidence_id
+                                WHERE l.document_id = c.document_id AND e.sha256 = c.sha256) END
              ORDER BY k, o LIMIT ?1",
         )?;
         let rows = stmt
@@ -277,9 +359,14 @@ impl Database {
         let mut stmt = self.conn.prepare(
             "SELECT d.id, d.context_id FROM documents d
              WHERE NOT EXISTS (SELECT 1 FROM source_files s WHERE s.document_id = d.id)
-               AND NOT EXISTS (SELECT 1 FROM evidence e WHERE e.document_id = d.id) ORDER BY d.id LIMIT ?1",
+               AND NOT EXISTS (SELECT 1 FROM evidence_documents l WHERE l.document_id = d.id) ORDER BY d.id LIMIT ?1",
         )?;
         let rows = stmt.query_map([limit], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
+}
+
+/// A document's rows with that document as theirs (a row may be linked to several).
+fn of_document(rows: impl Iterator<Item = rusqlite::Result<EvidenceInfo>>, document_id: i64) -> Result<Vec<EvidenceInfo>> {
+    Ok(rows.map(|r| r.map(|i| EvidenceInfo { document_id: Some(document_id), ..i })).collect::<rusqlite::Result<Vec<_>>>()?)
 }

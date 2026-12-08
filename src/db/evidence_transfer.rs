@@ -23,15 +23,24 @@ use crate::evidence::stored;
 
 impl Database {
     /// The rows a transfer carries: sent or stamped (open rows have no proof yet), of collection `context_id` — by
-    /// the collection noted with the row or its document's — or of every collection, also deleted ones (`None`).
+    /// the collection noted with the row or a linked document's, `document_id` then its document in that collection
+    /// (`None` without one) — or of every collection, also deleted ones (`None`).
     pub fn evidence_to_carry(&self, context_id: Option<i64>) -> Result<Vec<EvidenceInfo>> {
+        const IN_CONTEXT: &str = "SELECT l.document_id FROM evidence_documents l JOIN documents d ON d.id = l.document_id
+                                  WHERE l.evidence_id = e.id AND d.context_id = ?1";
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT {INFO_COLUMNS} FROM evidence WHERE state IN ('sent', 'stamped')
-               AND (?1 IS NULL OR context_id = ?1 OR document_id IN (SELECT id FROM documents WHERE context_id = ?1))
-             ORDER BY id"
+            "SELECT {INFO_COLUMNS}, (SELECT MIN(document_id) FROM ({IN_CONTEXT})) FROM evidence e WHERE e.state IN ('sent', 'stamped')
+               AND (?1 IS NULL OR e.context_id = ?1 OR EXISTS ({IN_CONTEXT}))
+             ORDER BY e.id"
         ))?;
-        let rows = stmt.query_map([context_id], info)?.collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+        let rows = stmt.query_map([context_id], |r| {
+            let i = info(r)?;
+            Ok(match context_id {
+                Some(_) => EvidenceInfo { document_id: r.get(10)?, ..i },
+                None => i,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// The round with `r.root`, recorded when it is new (`pending`, no blocks; the caller adds them with
@@ -55,7 +64,7 @@ impl Database {
     }
 
     /// The row of `e` (state `sent`; the caller's `update_round` marks it stamped). A row with the same file and
-    /// record is kept and only gets the document when it had none. Returns its id and whether it is new.
+    /// record is kept and only gets the document when no document links it. Returns its id and whether it is new.
     pub fn receive_evidence(&self, keys: &EvidenceKeys, e: &ReceivedEvidence) -> Result<(i64, bool)> {
         let record = &e.row.record;
         let sha = hex(&record.sha256);
@@ -69,23 +78,24 @@ impl Database {
                 .optional()?;
             if let Some(id) = known {
                 if let Some(doc) = e.document_id {
-                    self.conn.execute(
-                        "UPDATE evidence SET document_id = ?1, context_id = COALESCE(context_id, ?2) WHERE id = ?3 AND document_id IS NULL",
-                        params![doc, e.context_id, id],
-                    )?;
+                    let linked: bool =
+                        self.conn.query_row("SELECT EXISTS (SELECT 1 FROM evidence_documents WHERE evidence_id = ?1)", [id], |r| r.get(0))?;
+                    if !linked {
+                        self.conn.execute("INSERT INTO evidence_documents (evidence_id, document_id) VALUES (?1, ?2)", params![id, doc])?;
+                        self.conn.execute("UPDATE evidence SET context_id = COALESCE(context_id, ?1) WHERE id = ?2", params![e.context_id, id])?;
+                    }
                 }
                 return Ok((id, false));
             }
             self.conn.execute(
-                "INSERT INTO evidence (sha256, byte_size, meta_sha256, meta_enc, nonces_enc, device_id, document_id,
+                "INSERT INTO evidence (sha256, byte_size, meta_sha256, meta_enc, nonces_enc, device_id,
                      context_id, root_id, why, seen_at, state, key_gen)
-                 VALUES (?1, ?2, ?3, '', '', ?4, ?5, ?6, NULL, ?7, ?8, 'sent', ?9)",
+                 VALUES (?1, ?2, ?3, '', '', ?4, ?5, NULL, ?6, ?7, 'sent', ?8)",
                 params![
                     sha,
                     record.rest.size as i64,
                     meta,
                     record.device.device_id,
-                    e.document_id,
                     e.context_id,
                     e.why,
                     e.seen_at,
@@ -99,6 +109,9 @@ impl Database {
                 "UPDATE evidence SET meta_enc = ?1, nonces_enc = ?2, key_gen = ?3 WHERE id = ?4",
                 params![meta_enc, nonces_enc, version, id],
             )?;
+            if let Some(doc) = e.document_id {
+                self.conn.execute("INSERT INTO evidence_documents (evidence_id, document_id) VALUES (?1, ?2)", params![id, doc])?;
+            }
             Ok((id, true))
         })
     }

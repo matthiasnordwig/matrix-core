@@ -16,7 +16,7 @@
 //! are deliberate no-ops); v75 fills sender, date and folder of existing documents
 //! (`doc_meta.rs`); v90 rebuilds `contexts` so a collection's number is never given again; v91 links each place
 //! to its root by path (`source_roots.rs::root_for`); v92 adds the timestamp proofs (`evidence*.rs`, never removed by a
-//! cascade from documents or collections).
+//! cascade from documents or collections); v94 links a proof to every document of its file (`evidence_documents`).
 //! Repository methods live in the sibling files as `impl Database` blocks; all row types live in `models.rs`.
 
 use std::path::Path;
@@ -291,6 +291,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("schema_v91.sql"),
     include_str!("schema_v92.sql"),
     include_str!("schema_v93.sql"),
+    include_str!("schema_v94.sql"),
 ];
 
 /// The embedded database handle. Repository methods are implemented across the
@@ -491,5 +492,7 @@ mod saved_scope_tests;
 mod evidence_tests;
 #[cfg(test)]
 mod evidence_case_tests;
+#[cfg(test)]
+mod evidence_documents_tests;
 #[cfg(test)]
 mod evidence_transfer_tests;

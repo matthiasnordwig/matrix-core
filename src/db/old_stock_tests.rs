@@ -12,8 +12,9 @@ use rusqlite::Connection;
 use super::vision_tests::migrate_to;
 use super::Database;
 
-/// Schema versions of the shipped releases (0.2.2, 0.2.4, 0.2.5, 0.2.6/7, 0.2.9/10, 0.2.12, 0.2.13) and the one before the newest.
-const RELEASES: [usize; 8] = [58, 68, 72, 77, 79, 84, 87, 89];
+/// Schema versions of the shipped releases (0.2.2, 0.2.4, 0.2.5, 0.2.6/7, 0.2.9/10, 0.2.12, 0.2.13, …, 0.2.18 = 90) and the
+/// one before the newest.
+const RELEASES: [usize; 10] = [58, 68, 72, 77, 79, 84, 87, 89, 90, 93];
 
 /// `(table, column or "*" for the whole table, why)`: what later migrations change on purpose.
 const EXPECTED: &[(&str, &str, &str)] = &[
@@ -23,6 +24,7 @@ const EXPECTED: &[(&str, &str, &str)] = &[
     ("ontology_parked_documents", "*", "the open drops parked evidence past its keeping time (the seeded time is 1970)"),
     ("ontology_parked_chunks", "*", "as ontology_parked_documents"),
     ("ontology_parked_evidence", "*", "as ontology_parked_documents"),
+    ("evidence", "document_id", "schema_v94: a row's documents moved to `evidence_documents` (`evidence_documents_tests.rs`)"),
 ];
 
 type Rows = BTreeMap<i64, BTreeMap<String, Value>>;
@@ -39,7 +41,7 @@ fn tables(conn: &Connection) -> Vec<(String, String)> {
     .collect()
 }
 
-/// Two rows in every table: integers are the row number (so every reference finds its row), texts the first
+/// Two rows in every table (one where only one fits): integers are the row number (so every reference finds its row), texts the first
 /// value their CHECK allows, else `<column><n>`.
 fn seed(conn: &Connection) -> Vec<String> {
     conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
@@ -52,7 +54,9 @@ fn seed(conn: &Connection) -> Vec<String> {
             .unwrap()
             .map(Result::unwrap)
             .collect();
-        for n in 1..=2i64 {
+        // a table of one row (`CHECK (id = 1)`, e.g. `evidence_lease`) gets one
+        let rows = if sql.contains("CHECK (id = 1)") { 1 } else { 2 };
+        for n in 1..=rows {
             let values: Vec<Value> = cols
                 .iter()
                 .map(|(name, ty)| {
