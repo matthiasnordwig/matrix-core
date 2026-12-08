@@ -177,7 +177,8 @@ impl PassageEmbedder {
             Start::Measure => state.measure = !me.adapters.is_empty(),
             Start::Graphics { adapter, from_tokens } => match OrtEmbedder::load_on_adapter(&me.model, adapter) {
                 Ok(e) => state.graphics = Some(Graphics { adapter, from_tokens, embedder: Arc::new(e) }),
-                Err(e) => me.failed(&mut state, adapter, format!("load: {e}")),
+                // Only this load is on the CPU now (no session to try again): said as such.
+                Err(e) => me.emit(WayEvent::GraphicsFailed { adapter: Some(adapter), error: format!("load: {e}"), failures: 1, cpu_from_now: true }),
             },
         }
         drop(state);
