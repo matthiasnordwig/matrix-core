@@ -17,6 +17,8 @@ pub struct Sessions<T> {
 }
 
 impl<T> Sessions<T> {
+    // The one static (`passage_way::CARD`) exists only with ONNX.
+    #[cfg_attr(not(feature = "onnx"), allow(dead_code))]
     pub(crate) const fn new() -> Self {
         Sessions { held: RwLock::new(Vec::new()), yielding: AtomicUsize::new(0), stand: AtomicU64::new(0) }
     }

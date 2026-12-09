@@ -9,7 +9,7 @@
 //! ([`FILE_PRESENT_SQL`], [`Database::missing_document_ids`]); reading a chunk by id
 //! still works. Documents of an update that did not
 //! finish carry `pending` and are invisible to [`Database::source_files`]; the
-//! update lists them with [`Database::pending_source_documents`] to remove them; a
+//! update lists them with [`Database::pending_source_files`] and removes those it cannot keep; a
 //! document without any row is never a leftover (an older program writes none).
 //! Every function is scoped to one context.
 //!
@@ -155,6 +155,16 @@ impl Database {
             "SELECT document_id FROM source_files WHERE context_id = ?1 AND pending = 1 ORDER BY document_id",
         )?;
         let rows = stmt.query_map([context_id], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// The `pending` rows of `context_id` as `(document_id, path)`, by document: what an update that did not finish
+    /// left, for the next one to judge (services `pipeline/resync.rs`, a new file's finished document is kept).
+    pub fn pending_source_files(&self, context_id: i64) -> Result<Vec<(i64, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT document_id, path FROM source_files WHERE context_id = ?1 AND pending = 1 ORDER BY document_id, path",
+        )?;
+        let rows = stmt.query_map([context_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 

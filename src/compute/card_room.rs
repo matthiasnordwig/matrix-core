@@ -260,6 +260,6 @@ mod tests {
         const MB: u64 = 1 << 20;
         let grown = [(1024, 603 * MB), (2048, 1205 * MB)];
         let bound = probe_growth(&grown, 4096, 1051 * MB);
-        assert!(bound <= 8624 * MB && bound >= 2400 * MB, "{} MB", bound / MB);
+        assert!((2400 * MB..=8624 * MB).contains(&bound), "{} MB", bound / MB);
     }
 }

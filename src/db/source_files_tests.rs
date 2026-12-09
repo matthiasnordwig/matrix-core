@@ -91,6 +91,7 @@ fn pending_rows_are_not_listed_until_confirmed() {
     db.record_source_file(&source(doc, ctx, "/d/a.txt"), true).unwrap();
     assert!(db.source_files(ctx).unwrap().is_empty());
     assert_eq!(db.pending_source_documents(ctx).unwrap(), vec![doc]);
+    assert_eq!(db.pending_source_files(ctx).unwrap(), vec![(doc, "/d/a.txt".to_string())]);
     assert_eq!(db.mark_sources_missing(ctx, &["/d/a.txt".into()], 1).unwrap(), 0, "pending rows are never marked");
     db.confirm_pending_sources(ctx, &[doc]).unwrap();
     assert_eq!(db.source_files(ctx).unwrap().len(), 1);
@@ -108,6 +109,7 @@ fn every_call_stays_inside_its_context() {
     assert!(db.missing_source_documents(&[b]).unwrap().is_empty());
     db.confirm_pending_sources(a, &[db_doc]).unwrap();
     assert_eq!(db.pending_source_documents(b).unwrap(), vec![db_doc], "context a cannot confirm b's rows");
+    assert!(db.pending_source_files(a).unwrap().is_empty(), "b's pending row is not a's");
     assert_eq!(db.set_source_present(b, "/shared/x.txt", 1, 1).unwrap(), 0, "b's row is pending");
     assert_eq!(db.missing_source_documents(&[a]).unwrap().len(), 1, "b's call did not touch a");
 }
