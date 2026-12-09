@@ -59,3 +59,15 @@ fn deleting_the_standing_passage_hands_vector_and_repeats_to_the_next() {
     let d_doc = doc(&db, ctx, "d.eml");
     assert!(db.create_chunk_once(&chunk(ctx, d_doc, "text"), Some("k")).unwrap().is_omitted);
 }
+
+/// `has_embeddings`: a collection is searchable with a model once one vector of that model is in (a run still going).
+#[test]
+fn one_vector_of_the_model_makes_a_collection_searchable() {
+    let (db, ctx, a, _) = setup();
+    let model = db.context(ctx).unwrap().unwrap().embedding_model_id.unwrap();
+    assert!(!db.has_embeddings(ctx, model).unwrap());
+    let c = db.create_chunk_once(&chunk(ctx, a, "text"), None).unwrap();
+    db.insert_embedding(&NewEmbedding { chunk_id: c.id, context_id: ctx, document_id: a, embedding_model_id: model, dim: 2, vector: vec![1.0, 0.0] }).unwrap();
+    assert!(db.has_embeddings(ctx, model).unwrap());
+    assert!(!db.has_embeddings(ctx, model + 1).unwrap(), "another model's vectors do not count");
+}

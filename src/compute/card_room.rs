@@ -102,6 +102,30 @@ pub fn probe_growth(grown: &[(usize, u64)], next: usize, after_load: u64) -> u64
     at_next.ceil() as u64
 }
 
+/// Whether a run that grew `grew` bytes past the session's use before it spoils the measurement (`outgrew`,
+/// `embedding/passage_walk.rs`: held for the program run only, longer lengths not run), `bound` its
+/// [`probe_growth`] from `grown`. What the bound guards is that measuring pushes nothing off the card: with the room
+/// before the run known (`room`), a run that still fitted in it pushed nothing off and holds, however far past the
+/// curve (L4: 7,712 MB grown, 7,650 MB expected, 23 GB free — measured anew at every start). Without limits only the
+/// curve guards: past it by more than the measured points lie off it ([`fit_scatter`]).
+pub fn grew_past(grew: u64, bound: u64, room: Option<u64>, grown: &[(usize, u64)]) -> bool {
+    match room {
+        Some(room) => grew > room,
+        None => grew > bound.saturating_add((bound as f64 * fit_scatter(grown)).ceil() as u64),
+    }
+}
+
+/// How far measured growth points lie off the curve [`probe_growth`] draws through the ones before them: the largest
+/// share by which a point missed its prediction (0 before a third point).
+fn fit_scatter(grown: &[(usize, u64)]) -> f64 {
+    (2..grown.len())
+        .filter_map(|i| {
+            let want = probe_growth(&grown[..i], grown[i].0, 0) as f64;
+            (want > 0.0).then(|| (grown[i].1 as f64 - want).abs() / want)
+        })
+        .fold(0.0, f64::max)
+}
+
 /// Whether a measurement cut short by room could now go one length further with `room` free (no
 /// session of ours loaded): with what it measured (`need`: the session's load and its use after the
 /// longest length run) that use plus the next length's bound ([`probe_growth`], the ladder doubles);
@@ -301,4 +325,21 @@ mod tests {
         let bound = probe_growth(&grown, 4096, 1051 * MB);
         assert!((2400 * MB..=8624 * MB).contains(&bound), "{} MB", bound / MB);
     }
+
+    /// Without known room only the curve guards, with the measured scatter as leeway: a run just past a curve its
+    /// points scatter around holds, one far past it spoils; with the room known, fitting in it decides.
+    #[test]
+    fn a_run_spoils_the_measurement_only_past_what_fitted() {
+        let mb = 1u64 << 20;
+        // Points off the square by about 2 % (counters' rounding): 1 % past the next bound is within that.
+        let scattered = [(1024, 480 * mb), (2048, 1_960 * mb), (4096, 7_650 * mb)];
+        let bound = probe_growth(&scattered[..2], 4096, 0);
+        assert!(super::fit_scatter(&scattered) > 0.0);
+        assert!(!grew_past(bound + bound / 200, bound, None, &scattered[..3]), "just past: kept");
+        assert!(grew_past(bound * 2, bound, None, &scattered[..3]), "far past: not kept");
+        assert!(grew_past(bound + 1, bound, None, &[]), "no scatter measured: the curve itself");
+        assert!(!grew_past(7_712 * mb, 7_650 * mb, Some(23_000 * mb), &[]), "fitted the room (L4): kept");
+        assert!(grew_past(7_712 * mb, 7_650 * mb, Some(7_700 * mb), &[]), "more than was free: not kept");
+    }
 }
+

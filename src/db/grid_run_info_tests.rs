@@ -127,7 +127,7 @@ fn v70_drops_the_dead_grid_sheet_tables() {
 }
 
 fn dora() -> NotSearchable {
-    NotSearchable { id: 7, name: "DORA".into(), reason: "not_indexed".into() }
+    NotSearchable { id: 7, name: "DORA".into(), reason: "not_indexed".into(), percent: None }
 }
 
 /// schema_v81: the unsearched sources stay with the run; an empty list stores NULL, a re-run
@@ -137,7 +137,7 @@ fn unsearched_sources_round_trip_and_a_rerun_overwrites_them() {
     let db = db();
     db.upsert_grid_run_meta("run-n", "sys", None).unwrap();
     assert!(db.grid_run_meta("run-n").unwrap().unwrap().sources_not_searched.is_empty());
-    let empty = NotSearchable { id: 8, name: "Empty".into(), reason: "no_documents".into() };
+    let empty = NotSearchable { id: 8, name: "Empty".into(), reason: "partly_indexed".into(), percent: Some(98) };
     db.set_grid_run_not_searched("run-n", &[dora(), empty.clone()]).unwrap();
     assert_eq!(db.grid_run_meta("run-n").unwrap().unwrap().sources_not_searched, vec![dora(), empty.clone()]);
     db.upsert_grid_run_meta("run-n", "sys2", None).unwrap();
@@ -238,3 +238,11 @@ fn runs_of_the_same_second_list_the_later_started_first() {
     let runs: Vec<String> = db.list_grid_runs().unwrap().into_iter().map(|r| r.run_id).collect();
     assert_eq!(runs, ["1796326288060", "1796326289193"]);
 }
+
+/// Lists stored before `percent` existed still read (no field: `None`).
+#[test]
+fn an_older_list_without_percent_still_reads() {
+    let old: Vec<NotSearchable> = serde_json::from_str(r#"[{"id":7,"name":"DORA","reason":"indexing"}]"#).unwrap();
+    assert_eq!(old[0].percent, None);
+}
+
