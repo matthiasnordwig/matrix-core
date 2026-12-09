@@ -432,14 +432,14 @@ fn measuring_pushes_no_other_model_off_the_card() {
     let need = seen.card_need.unwrap();
     assert_eq!(need.after_load, GB);
     assert_eq!(need.at.iter().map(|x| x.0).collect::<Vec<_>>(), [64, 128, 256, 512, 1024, 2048, 4096, 8192]);
-    // A chat model holds 20 GB: up to 2 048 tokens fit, longer is not run.
+    // A chat model holds 20 GB: up to 4 096 tokens fit, longer is not run.
     let (got, seen) = walked_on(&[fast()], &[], Memory::card(20 * GB));
     let (choice, reason, clean) = got.unwrap();
     assert_eq!((choice, clean), (Some((0, 512)), true), "{reason}");
-    assert!(seen.calls.iter().all(|c| c.1 <= 2048), "{reason}");
-    assert!(reason.contains("4096 tokens may need"), "{reason}");
+    assert!(seen.calls.iter().all(|c| c.1 <= 4096), "{reason}");
+    assert!(reason.contains("8192 tokens may need"), "{reason}");
     assert!(seen.cramped, "cut short by the room: held for this run, not kept");
-    assert_eq!(seen.cpu, [63, 8192, 2048, 1024, 512, 256], "the CPU only where the card may take passages, down to its loss");
+    assert_eq!(seen.cpu, [63, 8192, 4096, 2048, 1024, 512, 256], "the CPU only where the card may take passages, down to its loss");
     // Almost all: the model itself does not fit, nothing loads.
     let (got, seen) = walked_on(&[fast()], &[], Memory::card(22 * GB + GB / 2));
     let (choice, reason, clean) = got.unwrap();
@@ -458,6 +458,21 @@ fn a_run_over_the_time_limit_still_has_its_vectors_checked() {
     let (choice, reason, _) = got.unwrap();
     assert_eq!(choice, None);
     assert!(reason.contains("other vectors at 8192 tokens"), "{reason}");
+}
+
+/// The RX 7900 XTX (2026-12-09): 24 516 MB, another program's chat model and the desktop 12 613 MB,
+/// the session 1 051 MB after loading and growing about linearly (1 205 MB by 2 048 tokens; here a
+/// pool keeping every size). 4 096 and 8 192 tokens are measured, nothing pushed off.
+#[test]
+fn the_pc_beside_a_chat_model_measures_the_long_lengths() {
+    const MB: u64 = 1 << 20;
+    let mem = Memory { total: 24_516 * MB, other: 12_613 * MB, load: 1051 * MB, work: |n| n as u64 * 304_000, ..Memory::card(0) };
+    let (got, seen) = walked_on(&[card(20.0, 0.01)], &[], mem);
+    let (choice, reason, _) = got.unwrap();
+    assert!(choice.is_some(), "{reason}");
+    let measured: Vec<usize> = seen.card_need.unwrap().at.iter().map(|x| x.0).collect();
+    assert!(measured.contains(&4096) && measured.contains(&8192), "{measured:?}; {reason}");
+    assert!(!seen.mem.pushed && !seen.cramped, "{reason}");
 }
 
 /// An integrated unit computes from main memory: no card room, every length measured.

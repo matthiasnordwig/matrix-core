@@ -53,26 +53,40 @@ pub struct CardNow {
     pub room: Option<u64>,
 }
 
-/// DirectML's buffer pool rounds every allocation up to a power of two: a size it holds is at most
-/// this many times what the run needed.
-pub const POOL_ROUNDING: f64 = 2.0;
-
 /// Room on a card for the passages: its memory `total` less what all programs use on it now, the
 /// `margin` and `planned` (this app's models about to load onto a card).
 pub fn room(total: u64, all_used: u64, margin: u64, planned: u64) -> u64 {
     total.saturating_sub(all_used).saturating_sub(margin).saturating_sub(planned)
 }
 
-/// Upper bound of what a run at `next` tokens adds to a session that grew `grown` bytes beyond
-/// its load (`after_load`) with runs up to `last` tokens: a transformer's work memory grows at most
-/// with the square of the input (attention), and the pool rounds up ([`POOL_ROUNDING`]). With no
-/// growth seen yet (the load's pool took the short runs) the load itself is the only scale known.
-pub fn probe_growth(last: usize, grown: u64, next: usize, after_load: u64) -> u64 {
-    if grown == 0 {
-        return after_load;
-    }
-    let r = next as f64 / last.max(1) as f64;
-    (grown as f64 * r * r * POOL_ROUNDING).ceil() as u64
+/// Upper bound of what a run at `next` tokens adds to a session, from its growth beyond its load
+/// measured so far (`grown`: tokens and bytes after runs up to them, shortest first). A
+/// transformer's work memory is at most `a·n + b·n²` (activations per token, attention), so the two
+/// longest measured points (the other at most half as long) fix `a` and `b` (both at least 0: the square caps it, a line is the
+/// least) and the bound is that curve at `next`, taken whole as new memory. The pool's rounding up
+/// to powers of two needs no factor: the ladder doubles, and a doubled size rounds to the doubled
+/// rounded one, so the measured points carry it. One point: the square from it; none (the load's
+/// pool took the short runs): the load itself (`after_load`), the only scale known.
+pub fn probe_growth(grown: &[(usize, u64)], next: usize, after_load: u64) -> u64 {
+    let seen: Vec<(f64, f64)> = grown.iter().filter(|(_, b)| *b > 0).map(|(n, b)| (*n as f64, *b as f64)).collect();
+    let next = next as f64;
+    let Some(&(n2, g2)) = seen.last() else { return after_load };
+    // The other point at most half as long: close lengths turn the counters' rounding into slope.
+    let at_next = match seen.iter().rev().find(|(n, _)| *n * 2.0 <= n2) {
+        None => g2 / (n2 * n2) * next * next,
+        Some(&(n1, g1)) => {
+            let b = (g2 / n2 - g1 / n1) / (n2 - n1);
+            let a = g1 / n1 - b * n1;
+            if b < 0.0 {
+                (g1 / n1).max(g2 / n2) * next
+            } else if a < 0.0 {
+                (g1 / (n1 * n1)).max(g2 / (n2 * n2)) * next * next
+            } else {
+                a * next + b * next * next
+            }
+        }
+    };
+    at_next.ceil() as u64
 }
 
 /// Whether a measurement cut short by room could now go one length further with `room` free (no
@@ -82,8 +96,11 @@ pub fn probe_growth(last: usize, grown: u64, next: usize, after_load: u64) -> u6
 /// the load ([`probe_growth`] with no growth seen).
 pub fn next_fits(need: Option<&CardNeed>, weights: u64, room: u64) -> bool {
     let wanted = match need.and_then(|n| n.at.last().map(|last| (n, *last))) {
-        Some((n, (tokens, held))) => held.max(n.after_load) + probe_growth(tokens, held.saturating_sub(n.after_load), tokens * 2, n.after_load),
-        None => weights + probe_growth(1, 0, 2, weights),
+        Some((n, (tokens, held))) => {
+            let grown: Vec<(usize, u64)> = n.at.iter().map(|(t, h)| (*t, h.saturating_sub(n.after_load))).collect();
+            held.max(n.after_load) + probe_growth(&grown, tokens * 2, n.after_load)
+        }
+        None => weights + probe_growth(&[], 2, weights),
     };
     room >= wanted
 }
@@ -190,7 +207,7 @@ mod tests {
     #[test]
     fn a_short_measurement_goes_on_once_the_next_length_fits() {
         let need = CardNeed { after_load: GB, at: vec![(64, GB + (1 << 20)), (2048, 2 * GB)] };
-        let wanted = 2 * GB + probe_growth(2048, GB, 4096, GB);
+        let wanted = 2 * GB + probe_growth(&[(64, 1 << 20), (2048, GB)], 4096, GB);
         assert!(!next_fits(Some(&need), GB, wanted - 1));
         assert!(next_fits(Some(&need), GB, wanted));
         // Nothing loaded: the model and its first run.
@@ -209,18 +226,40 @@ mod tests {
         assert_eq!(need_for(&CardNeed::default(), 10), None);
     }
 
-    /// The bound for the next length holds for any work memory growing at most with the square of
-    /// the input, after the pool's rounding.
+    /// The bound for the next length holds for any work memory `a·n + b·n²`, whether the pool keeps
+    /// only the largest size or every one.
     #[test]
-    fn the_next_length_is_bounded_from_the_last() {
-        for (a, b) in [(0.0, 1.0), (1.0, 0.0), (3.0, 0.01), (1e6, 1e-3)] {
-            let work = |n: usize| a * n as f64 + b * (n * n) as f64;
-            for (last, next) in [(63, 64), (64, 128), (2048, 4096)] {
-                let held = work(last).ceil() as u64;
-                let rounded = (work(next) * POOL_ROUNDING).ceil() as u64;
-                assert!(probe_growth(last, held, next, GB) >= rounded, "{a} {b}: {last} → {next}");
+    fn the_next_length_is_bounded_from_the_measured_points() {
+        let ladder = [63usize, 64, 128, 256, 512, 1024, 2048, 4096, 8192];
+        // Whole bytes at the lengths fitted from (rounding to bytes would shift the fit by a few, which
+        // the margin of the room covers many times over).
+        for (a, b) in [(0.0, 1.0), (1.0, 0.0), (3.0, 0.25), (1e6, 0.5), (588_000.0, 0.0), (1e5, 50.0)] {
+            let work = |n: usize| (a * n as f64 + b * (n * n) as f64).ceil() as u64;
+            for keeps_all in [false, true] {
+                let mut grown: Vec<(usize, u64)> = Vec::new();
+                for &n in &ladder {
+                    if let Some(&(_, before)) = grown.last() {
+                        let bound = probe_growth(&grown, n, GB);
+                        assert!(bound >= work(n), "{a} {b} {keeps_all}: {n}: {bound} < {}", work(n));
+                        grown.push((n, if keeps_all { before + work(n) } else { work(n) }));
+                    } else {
+                        grown.push((n, work(n)));
+                    }
+                }
             }
         }
-        assert_eq!(probe_growth(63, 0, 64, GB), GB, "no growth seen: the load's size");
+        assert_eq!(probe_growth(&[(63, 0)], 64, GB), GB, "no growth seen: the load's size");
+        assert_eq!(probe_growth(&[(1024, 100)], 2048, GB), 400, "one point: the square");
+    }
+
+    /// The RX 7900 XTX beside another program's chat model (2026-12-09): 8 624 MB free after the
+    /// session grew 1 205 MB by 2 048 tokens (its load 1 051 MB), growing about linearly. 4 096
+    /// tokens must be measured (the square times two asked for 9 640 MB).
+    #[test]
+    fn the_pc_measures_4096_tokens_beside_the_chat_model() {
+        const MB: u64 = 1 << 20;
+        let grown = [(1024, 603 * MB), (2048, 1205 * MB)];
+        let bound = probe_growth(&grown, 4096, 1051 * MB);
+        assert!(bound <= 8624 * MB && bound >= 2400 * MB, "{} MB", bound / MB);
     }
 }

@@ -129,7 +129,7 @@ pub(crate) fn walk<G>(
             }
         };
         let (first_limit, _) = graphics_limits(first_ms);
-        if after_load.is_some_and(|after| !fits(card, warm, probe_growth(1, 0, warm, after), &mut notes)) {
+        if after_load.is_some_and(|after| !fits(card, warm, probe_growth(&[], warm, after), &mut notes)) {
             cramped = true;
             continue;
         }
@@ -156,9 +156,11 @@ pub(crate) fn walk<G>(
         if let Some(after) = after_load {
             need.after_load = after;
             let mut last = (warm, grown(card).unwrap_or(after));
+            // Growth beyond the load after each run, the base of the next length's bound.
+            let mut points = vec![(warm, last.1.saturating_sub(after))];
             let mut too_long = None;
             for &n in mine.iter().rev() {
-                if !fits(card, n, probe_growth(last.0, last.1.saturating_sub(after), n, after), &mut notes) {
+                if !fits(card, n, probe_growth(&points, n, after), &mut notes) {
                     too_long = Some(n);
                     cramped = true;
                     break;
@@ -167,7 +169,10 @@ pub(crate) fn walk<G>(
                 let held = grown(card).unwrap_or(last.1).max(last.1);
                 last = (n, held);
                 match &r {
-                    Ok(Some(_)) => need.at.push((n, held)),
+                    Ok(Some(_)) => {
+                        need.at.push((n, held));
+                        points.push((n, held.saturating_sub(after)));
+                    }
                     Ok(None) => too_long = Some(n),
                     // No result (graphics unit first): measured on.
                     Err(_) => {}
