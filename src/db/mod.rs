@@ -495,6 +495,8 @@ mod evidence_tests;
 #[cfg(test)]
 mod evidence_case_tests;
 #[cfg(test)]
+mod evidence_paid_tests;
+#[cfg(test)]
 mod evidence_documents_tests;
 #[cfg(test)]
 mod evidence_transfer_tests;
