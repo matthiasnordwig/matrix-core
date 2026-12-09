@@ -52,6 +52,11 @@ pub mod graphics_way;
 /// Where the search model's passages run: CPU, or from a measured length on a DirectML adapter.
 #[cfg(feature = "onnx")]
 pub mod passage_way;
+/// The passages' measurement of CPU and DirectML adapters (`passage_way.rs`).
+#[cfg(feature = "onnx")]
+mod passage_walk;
+/// The passages' DirectML sessions, which give way to a model loading onto the card.
+pub mod card_sessions;
 /// Minimal reader for ONNX model files (graph nodes, attributes, int64 initializers), pure.
 pub mod onnx_proto;
 

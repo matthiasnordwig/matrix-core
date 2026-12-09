@@ -76,6 +76,20 @@ pub fn adapters() -> Vec<DxgiAdapter> {
     }
 }
 
+/// DXGI's view of adapter `luid`'s own memory for this process (Windows; elsewhere `None`): the
+/// budget the system gives it there (what other programs use already taken off) and its use.
+pub fn video_memory(luid: u64) -> Option<(u64, u64)> {
+    #[cfg(all(windows, feature = "onnx"))]
+    {
+        windows_dxgi::video_memory(luid)
+    }
+    #[cfg(not(all(windows, feature = "onnx")))]
+    {
+        let _ = luid;
+        None
+    }
+}
+
 #[cfg(all(windows, feature = "onnx"))]
 mod windows_dxgi {
     use windows::core::Interface;
@@ -113,5 +127,19 @@ mod windows_dxgi {
             });
         }
         out
+    }
+
+    pub fn video_memory(luid: u64) -> Option<(u64, u64)> {
+        use windows::Win32::Foundation::LUID;
+        use windows::Win32::Graphics::Dxgi::{IDXGIAdapter3, IDXGIFactory4, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO};
+        // SAFETY: plain COM factory creation; the interfaces are released when dropped.
+        let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory4>() }.ok()?;
+        let id = LUID { LowPart: (luid & 0xffff_ffff) as u32, HighPart: (luid >> 32) as i32 };
+        // SAFETY: fails for a LUID no adapter has.
+        let adapter: IDXGIAdapter3 = unsafe { factory.EnumAdapterByLuid(id) }.ok()?;
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        // SAFETY: `info` is a valid out-pointer for the call.
+        unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.ok()?;
+        Some((info.Budget, info.CurrentUsage))
     }
 }

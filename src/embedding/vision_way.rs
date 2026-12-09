@@ -206,7 +206,7 @@ impl Ways {
             self.graphics = Some((Some(session.0), session.1));
             self.cpu = None;
         }
-        self.emit(WayEvent::Chosen { adapter: self.graphics.as_ref().and_then(|g| g.0), from_tokens: 0, reason, clean, card_need: None });
+        self.emit(WayEvent::Chosen { adapter: self.graphics.as_ref().and_then(|g| g.0), from_tokens: 0, reason, clean, card_need: None, cramped: false });
         Ok(reference)
     }
 }

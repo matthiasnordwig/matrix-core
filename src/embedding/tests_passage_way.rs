@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use super::passage_way::walk;
+use super::passage_walk::walk;
 use crate::compute::card_room::{room, CardNeed, CardNow, GPU_MARGIN};
 use crate::compute::{graphics_limits, ladder, MIN_SPEEDUP};
 use crate::{CoreError, Result};
@@ -90,6 +90,7 @@ struct Seen {
     alive_at_end: Vec<u32>,
     cpu_classes: Vec<usize>,
     card_need: Option<CardNeed>,
+    cramped: bool,
     mem: Memory,
 }
 
@@ -155,9 +156,10 @@ fn walked_on(units: &[Option<Fake>], cpu_fails_at: &[usize], mem: Memory) -> (Ou
     let alive_at_end = live.borrow().clone();
     let cpu_classes = walked.as_ref().map(|w| w.cpu_classes.clone()).unwrap_or_default();
     let card_need = walked.as_ref().ok().and_then(|w| w.card_need.clone());
+    let cramped = walked.as_ref().is_ok_and(|w| w.cramped);
     let out = walked.map(|w| (w.chosen, w.reason, w.clean));
     let mem = mem.borrow().clone();
-    let seen = Seen { cpu: cpu_runs.into_inner(), calls: calls.into_inner(), alive_at_load: alive_at_load.into_inner(), alive_at_end, cpu_classes, card_need, mem };
+    let seen = Seen { cpu: cpu_runs.into_inner(), calls: calls.into_inner(), alive_at_load: alive_at_load.into_inner(), alive_at_end, cpu_classes, card_need, cramped, mem };
     (out, seen)
 }
 
@@ -426,6 +428,7 @@ fn measuring_pushes_no_other_model_off_the_card() {
     assert_eq!(got.unwrap().0, Some((0, 512)));
     let lengths: Vec<usize> = seen.calls.iter().map(|c| c.1).collect();
     assert_eq!(lengths, [63, 64, 128, 256, 512, 1024, 2048, 4096, 8192]);
+    assert!(!seen.cramped, "everything fitted: kept");
     let need = seen.card_need.unwrap();
     assert_eq!(need.after_load, GB);
     assert_eq!(need.at.iter().map(|x| x.0).collect::<Vec<_>>(), [64, 128, 256, 512, 1024, 2048, 4096, 8192]);
@@ -435,12 +438,26 @@ fn measuring_pushes_no_other_model_off_the_card() {
     assert_eq!((choice, clean), (Some((0, 512)), true), "{reason}");
     assert!(seen.calls.iter().all(|c| c.1 <= 2048), "{reason}");
     assert!(reason.contains("4096 tokens may need"), "{reason}");
+    assert!(seen.cramped, "cut short by the room: held for this run, not kept");
     assert_eq!(seen.cpu, [63, 8192, 2048, 1024, 512, 256], "the CPU only where the card may take passages, down to its loss");
     // Almost all: the model itself does not fit, nothing loads.
     let (got, seen) = walked_on(&[fast()], &[], Memory::card(22 * GB + GB / 2));
     let (choice, reason, clean) = got.unwrap();
     assert_eq!((choice, clean), (None, true), "{reason}");
     assert!(seen.alive_at_load.is_empty() && seen.calls.is_empty(), "{reason}");
+    assert!(seen.cramped, "the card lost only for want of room: not kept");
+    assert!(!walked(&[fast()], &[]).1.cramped, "no counters: nothing cut short");
+}
+
+/// A run kept from the memory's walk that is over the timed limit still has its vectors checked:
+/// other vectors there put the adapter out, not only \"too slow\".
+#[test]
+fn a_run_over_the_time_limit_still_has_its_vectors_checked() {
+    let slow_and_wrong = Some(Fake { fixed: 3_000.0, per: 0.1, vector: vec![0.0, 1.0], fail_at: vec![] });
+    let (got, _) = walked_on(&[slow_and_wrong], &[], Memory::card(0));
+    let (choice, reason, _) = got.unwrap();
+    assert_eq!(choice, None);
+    assert!(reason.contains("other vectors at 8192 tokens"), "{reason}");
 }
 
 /// An integrated unit computes from main memory: no card room, every length measured.

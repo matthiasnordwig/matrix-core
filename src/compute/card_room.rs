@@ -5,9 +5,12 @@
 //! the card to 13.1 GB plus 9.2 GB of main memory while a passages' session took 8.2 GB).
 //!
 //! - **Room** ([`room`]): the card's memory less what all programs use on it now (core
-//!   `device_memory::adapter_use`), [`GPU_MARGIN`] and what this app is about to load onto a card
-//!   (services `model_residency`). Asked before every run, because the use changes (a chat model
-//!   loads later).
+//!   `device_memory::adapter_use`; without those counters the budget DXGI gives this process less
+//!   its use, `dxgi::video_memory`; without both no room), [`GPU_MARGIN`] and what this app is about
+//!   to load onto a card (services `model_residency`). Asked before a passage of a length class the
+//!   loaded session has not run yet, because the use changes (a chat model loads later); a class it
+//!   ran keeps its buffers in the session's pool. A model loading onto the card takes the session
+//!   away first (`embedding/card_sessions.rs`).
 //! - **Need, measured** ([`CardNeed`]): while measuring, a fresh session's growth on the card after
 //!   loading and after a run at each length, from the shortest up; the next length runs only if its
 //!   bound ([`probe_growth`]) fits the room, so measuring pushes nothing off either. Longer passages
@@ -16,6 +19,10 @@
 //!   pool keeps buffers of other input sizes: 7.3 GB after passages up to 4 600 tokens), so it runs
 //!   on the card only with room for that; else the session is dropped and loaded anew if that makes
 //!   the room, else the passage goes to the CPU (and the session is dropped, the card is the others').
+//!   A class that had to reload [`RELOADS_IN_A_ROW`] times goes to the CPU while room stays short
+//!   ([`without_churn`]).
+//! - **A measurement cut short by room** (no load, or lengths not run) is held for the program run
+//!   only, not kept (services `compute_choice`): the card may be free at the next start.
 //!
 //! An adapter whose own memory cannot hold the model computes from main memory (an integrated unit),
 //! which services `model_residency` plans: no card room applies there (`room` `None`).
@@ -84,6 +91,24 @@ pub enum CardStep {
     Load,
     /// On the CPU; a loaded session is dropped.
     Cpu,
+    /// On the CPU, the loaded session kept for other passages.
+    CpuKeep,
+}
+
+/// Reloads in a row after which a length class goes to the CPU while the room stays short.
+pub const RELOADS_IN_A_ROW: u32 = 2;
+
+/// [`card_step`] for a passage of a class whose session had to be loaded anew `reloads` times in a
+/// row (`held`: a session is loaded): a class that would reload once more goes to the CPU, the
+/// session kept, until a passage of it runs without (each reload costs a load; with less than about
+/// twice its need free every passage of it would). The step and the class's new count.
+pub fn without_churn(step: CardStep, held: bool, reloads: u32) -> (CardStep, u32) {
+    match step {
+        CardStep::Run => (CardStep::Run, 0),
+        CardStep::Load if held && reloads >= RELOADS_IN_A_ROW => (CardStep::CpuKeep, reloads),
+        CardStep::Load if held => (CardStep::Load, reloads + 1),
+        other => (other, reloads),
+    }
 }
 
 /// [`CardStep`] for a passage a fresh session needs `need` bytes for ([`need_for`]), `after_load` of
@@ -130,6 +155,22 @@ mod tests {
         // An integrated unit computes from main memory: no card room applies.
         assert_eq!(card_step(need, after_load, None, None), CardStep::Load);
         assert_eq!(card_step(need, after_load, Some(9 * GB), None), CardStep::Run);
+    }
+
+    /// Room for a passage only with a fresh session: twice in a row, then the CPU until it fits.
+    #[test]
+    fn a_class_that_keeps_reloading_goes_to_the_cpu_while_room_is_short() {
+        let mut n = 0;
+        let mut steps = Vec::new();
+        for _ in 0..4 {
+            let (s, c) = without_churn(CardStep::Load, true, n);
+            steps.push(s);
+            n = c;
+        }
+        assert_eq!(steps, [CardStep::Load, CardStep::Load, CardStep::CpuKeep, CardStep::CpuKeep]);
+        assert_eq!(without_churn(CardStep::Run, true, n), (CardStep::Run, 0), "room again: the card");
+        assert_eq!(without_churn(CardStep::Load, false, 5), (CardStep::Load, 5), "a first load is no reload");
+        assert_eq!(without_churn(CardStep::Cpu, true, 0).0, CardStep::Cpu);
     }
 
     #[test]
