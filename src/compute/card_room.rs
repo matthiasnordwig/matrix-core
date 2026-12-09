@@ -21,8 +21,8 @@
 //!   the room, else the passage goes to the CPU (and the session is dropped, the card is the others').
 //!   A class that had to reload [`RELOADS_IN_A_ROW`] times goes to the CPU while room stays short
 //!   ([`without_churn`]).
-//! - **A measurement cut short by room** (no load, or lengths not run) is held for the program run
-//!   only, not kept (services `compute_choice`): the card may be free at the next start.
+//! - **A measurement cut short by room** (no load, or lengths not run) is not kept (services
+//!   `compute_choice`) and measured again once its next length fits ([`next_fits`]).
 //!
 //! An adapter whose own memory cannot hold the model computes from main memory (an integrated unit),
 //! which services `model_residency` plans: no card room applies there (`room` `None`).
@@ -73,6 +73,19 @@ pub fn probe_growth(last: usize, grown: u64, next: usize, after_load: u64) -> u6
     }
     let r = next as f64 / last.max(1) as f64;
     (grown as f64 * r * r * POOL_ROUNDING).ceil() as u64
+}
+
+/// Whether a measurement cut short by room could now go one length further with `room` free (no
+/// session of ours loaded): with what it measured (`need`: the session's load and its use after the
+/// longest length run) that use plus the next length's bound ([`probe_growth`], the ladder doubles);
+/// with nothing measured (none loaded, or `None`), loading (`weights`) and the first run, bounded by
+/// the load ([`probe_growth`] with no growth seen).
+pub fn next_fits(need: Option<&CardNeed>, weights: u64, room: u64) -> bool {
+    let wanted = match need.and_then(|n| n.at.last().map(|last| (n, *last))) {
+        Some((n, (tokens, held))) => held.max(n.after_load) + probe_growth(tokens, held.saturating_sub(n.after_load), tokens * 2, n.after_load),
+        None => weights + probe_growth(1, 0, 2, weights),
+    };
+    room >= wanted
 }
 
 /// Card memory a fresh session needs for a passage of `tokens` tokens: what it held after the
@@ -171,6 +184,19 @@ mod tests {
         assert_eq!(without_churn(CardStep::Run, true, n), (CardStep::Run, 0), "room again: the card");
         assert_eq!(without_churn(CardStep::Load, false, 5), (CardStep::Load, 5), "a first load is no reload");
         assert_eq!(without_churn(CardStep::Cpu, true, 0).0, CardStep::Cpu);
+    }
+
+    /// A measurement cut short beside a chat model goes on once the next length fits again.
+    #[test]
+    fn a_short_measurement_goes_on_once_the_next_length_fits() {
+        let need = CardNeed { after_load: GB, at: vec![(64, GB + (1 << 20)), (2048, 2 * GB)] };
+        let wanted = 2 * GB + probe_growth(2048, GB, 4096, GB);
+        assert!(!next_fits(Some(&need), GB, wanted - 1));
+        assert!(next_fits(Some(&need), GB, wanted));
+        // Nothing loaded: the model and its first run.
+        assert!(!next_fits(None, GB, 2 * GB - 1));
+        assert!(next_fits(None, GB, 2 * GB));
+        assert!(next_fits(Some(&CardNeed::default()), GB, 2 * GB), "nothing measured: as nothing loaded");
     }
 
     #[test]

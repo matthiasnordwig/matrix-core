@@ -5,18 +5,20 @@
 //! its session). The caller reserves the loading model's bytes first (services `model_residency`),
 //! so a passage after `make_way` sees them as taken (`compute::card_room`) and stays on the CPU.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// Sessions by owner id, each with this process's use of its card before it loaded.
 pub struct Sessions<T> {
     held: RwLock<Vec<(u64, u64, T)>>,
     yielding: AtomicUsize,
+    /// Counts [`make_way`](Self::make_way)s: a session loaded across one is not kept.
+    stand: AtomicU64,
 }
 
 impl<T> Sessions<T> {
     pub(crate) const fn new() -> Self {
-        Sessions { held: RwLock::new(Vec::new()), yielding: AtomicUsize::new(0) }
+        Sessions { held: RwLock::new(Vec::new()), yielding: AtomicUsize::new(0), stand: AtomicU64::new(0) }
     }
 
     fn read(&self) -> RwLockReadGuard<'_, Vec<(u64, u64, T)>> {
@@ -27,11 +29,22 @@ impl<T> Sessions<T> {
         self.held.write().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// `session` for owner `id` (replacing its old one), loaded when the card's own use was `before`.
-    pub fn put(&self, id: u64, before: u64, session: T) {
+    /// The count of [`make_way`](Self::make_way)s so far: taken before the room is checked for a load.
+    pub fn stand(&self) -> u64 {
+        self.stand.load(Ordering::SeqCst)
+    }
+
+    /// `session` for owner `id` (replacing its old one), loaded when the card's own use was `before`,
+    /// its room checked at [`stand`](Self::stand) `since`; false (dropped) if a model took the card
+    /// meanwhile: it loaded beside that model.
+    pub fn put(&self, id: u64, before: u64, session: T, since: u64) -> bool {
         let mut held = self.write();
         held.retain(|(i, ..)| *i != id);
+        if self.stand() != since {
+            return false;
+        }
         held.push((id, before, session));
+        true
     }
 
     /// Drops owner `id`'s session.
@@ -58,7 +71,10 @@ impl<T> Sessions<T> {
     /// Drops every session once the runs on them have ended; none starts meanwhile.
     pub fn make_way(&self) {
         self.yielding.fetch_add(1, Ordering::SeqCst);
-        let dropped = std::mem::take(&mut *self.write());
+        let mut held = self.write();
+        self.stand.fetch_add(1, Ordering::SeqCst);
+        let dropped = std::mem::take(&mut *held);
+        drop(held);
         drop(dropped);
         self.yielding.fetch_sub(1, Ordering::SeqCst);
     }
@@ -77,8 +93,8 @@ mod tests {
     #[test]
     fn a_model_taking_the_card_waits_for_the_running_passage_and_takes_every_session() {
         let s = Arc::new(Sessions::<String>::new());
-        s.put(1, 7, "card".into());
-        s.put(2, 9, "measuring".into());
+        s.put(1, 7, "card".into(), 0);
+        s.put(2, 9, "measuring".into(), 0);
         assert_eq!(s.before(1), Some(7));
         let (running, ran) = (mpsc::channel(), mpsc::channel::<()>());
         let passage = {
@@ -108,7 +124,10 @@ mod tests {
         chat.join().unwrap();
         assert_eq!((s.before(1), s.before(2)), (None, None), "every session gone");
         assert_eq!(s.run(1, |_| ()), None, "the next passage: the CPU");
-        s.put(1, 3, "again".into());
+        // A load that began before the model took the card is not kept beside it.
+        assert!(!s.put(1, 3, "loaded meanwhile".into(), 0));
+        assert_eq!(s.before(1), None);
+        assert!(s.put(1, 3, "again".into(), s.stand()));
         assert_eq!(s.run(1, |x| x.clone()).as_deref(), Some("again"));
         s.remove(1);
         assert_eq!(s.before(1), None);

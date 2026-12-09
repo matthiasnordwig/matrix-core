@@ -11,7 +11,8 @@ use crate::{CoreError, Result};
 /// What a measurement found: the adapter with its start length (`None`: the CPU), the reason (log),
 /// `clean`: nothing failed to load or run (a failed run is no result, `compute::pick_by_length`;
 /// whether such a measurement is kept is the caller's, `WayEvent::Chosen`), and the chosen adapter's
-/// measured memory (`card_need`; its `at` empty without memory counters).
+/// measured memory (`card_need`, with the CPU chosen the first measured adapter's; its `at` empty
+/// without memory counters).
 pub(crate) struct Walked {
     pub chosen: Option<(u32, usize)>,
     pub reason: String,
@@ -213,7 +214,12 @@ pub(crate) fn walk<G>(
     let cpu_classes = chosen.map_or_else(Vec::new, |(a, from)| {
         tries.iter().filter(|t| t.timed && t.graphics.adapter == a && t.graphics.ms.is_none() && t.tokens >= from).map(|t| t.tokens).collect()
     });
-    let card_need = chosen.and_then(|(a, _)| needs.into_iter().find(|(i, _)| *i == a).map(|(_, n)| n));
+    // The chosen adapter's; with the CPU chosen the first measured one's (a cut-short measurement
+    // goes on once that one's next length fits).
+    let card_need = match chosen {
+        Some((a, _)) => needs.into_iter().find(|(i, _)| *i == a).map(|(_, n)| n),
+        None => needs.into_iter().next().map(|(_, n)| n),
+    };
     let clean = !failed && !cpu.failed;
     for n in notes {
         reason.push_str("; ");
