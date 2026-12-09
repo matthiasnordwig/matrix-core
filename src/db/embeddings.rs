@@ -121,6 +121,16 @@ impl Database {
         }
     }
 
+    /// Whether `context_id` has any vector of `model_id`: a search with that model finds something in it (services
+    /// `source_readiness.rs`, while a run still indexes the rest).
+    pub fn has_embeddings(&self, context_id: i64, model_id: i64) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM embeddings WHERE context_id = ?1 AND embedding_model_id = ?2)",
+            [context_id, model_id],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Count stored vectors for a context without loading them — used for
     /// export size estimates and to decide whether a block of them is held (`vector_hold.rs`).
     pub fn count_embeddings_for_context(&self, context_id: i64) -> Result<i64> {
