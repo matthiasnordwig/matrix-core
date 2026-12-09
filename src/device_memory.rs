@@ -30,8 +30,10 @@
 //! still free of it (`ullAvailPageFile`) and this process's own commit (`PrivateUsage`). Windows
 //! refuses memory beyond that limit, whatever RAM is free, and with some drivers memory on a
 //! dedicated card counts against it too (Nvidia Vulkan, measured: card +19.1 GB, commit +22.5 GB,
-//! RAM +3.1 GB). Services `model_residency/commit.rs` keeps the models within it. Elsewhere `None`
-//! (macOS, iOS, Linux overcommit or end apps instead of refusing).
+//! RAM +3.1 GB). Services `model_residency/commit.rs` keeps the models' card part within it. The limit is
+//! the current one: a page file the system manages may still grow, by an amount (free disk, Windows' own
+//! cap) no documented query tells, so callers take it as it stands. Elsewhere `None` (macOS, iOS, Linux
+//! overcommit or end apps instead of refusing).
 
 
 /// Parse the `MemTotal:` line of `/proc/meminfo` (value in kB) into bytes.
