@@ -160,13 +160,21 @@ pub(crate) fn walk<G>(
             let mut points = vec![(warm, last.1.saturating_sub(after))];
             let mut too_long = None;
             for &n in mine.iter().rev() {
-                if !fits(card, n, probe_growth(&points, n, after), &mut notes) {
+                let bound = probe_growth(&points, n, after);
+                if !fits(card, n, bound, &mut notes) {
                     too_long = Some(n);
                     cramped = true;
                     break;
                 }
                 let r = graphics(&g, n, first_limit).map_err(|e| e.to_string());
                 let held = grown(card).unwrap_or(last.1).max(last.1);
+                // Grown past its bound (e.g. the load's pool took the short runs, the real need
+                // starts here): the next bound would rest on too little, longer lengths stay off.
+                if held - last.1 > bound {
+                    notes.push(format!("adapter {a}: {n} tokens grew {} MB, more than the {} MB expected; longer lengths not measured", (held - last.1) >> 20, bound >> 20));
+                    too_long = Some(n + 1);
+                    cramped = true;
+                }
                 last = (n, held);
                 match &r {
                     Ok(Some(_)) => {
@@ -177,9 +185,12 @@ pub(crate) fn walk<G>(
                     // No result (graphics unit first): measured on.
                     Err(_) => {}
                 }
+                let stopped = matches!(r, Ok(None));
                 ran.push((n, r));
-                if too_long.is_some() {
+                if stopped {
                     notes.push(format!("adapter {a}: {n} tokens over {first_limit:.0} ms, stopped"));
+                }
+                if too_long.is_some() {
                     break;
                 }
             }

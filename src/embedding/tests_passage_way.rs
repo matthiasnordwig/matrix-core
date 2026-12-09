@@ -475,6 +475,19 @@ fn the_pc_beside_a_chat_model_measures_the_long_lengths() {
     assert!(!seen.mem.pushed && !seen.cramped, "{reason}");
 }
 
+/// The load's pool takes the short runs (no growth seen), the real need jumps at 1 024 tokens past
+/// the bound (the load's size): that length is kept, longer ones are not measured, not kept.
+#[test]
+fn a_run_grown_past_its_bound_stops_the_longer_lengths() {
+    let mem = Memory { work: |n| if n < 1024 { 0 } else { 3 * GB }, ..Memory::card(2 * GB) };
+    let (got, seen) = walked_on(&[card(20.0, 0.01)], &[], mem);
+    let (_, reason, _) = got.unwrap();
+    assert!(reason.contains("1024 tokens grew 3072 MB, more than the 1024 MB expected"), "{reason}");
+    assert!(seen.calls.iter().all(|c| c.1 <= 1024), "{reason}");
+    assert_eq!(seen.card_need.unwrap().at.last().map(|x| x.0), Some(1024));
+    assert!(seen.cramped && !seen.mem.pushed, "{reason}");
+}
+
 /// An integrated unit computes from main memory: no card room, every length measured.
 #[test]
 fn an_integrated_unit_has_no_card_room() {
