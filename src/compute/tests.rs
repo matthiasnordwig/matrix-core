@@ -254,7 +254,7 @@ fn one_failure_keeps_nothing_three_in_a_row_keep_the_cpu() {
 #[test]
 fn image_encoder_tries_only_real_adapters() {
     use crate::compute::dxgi::{candidates, DxgiAdapter};
-    let a = |index, name: &str, vendor_id, software| DxgiAdapter { index, name: name.into(), vendor_id, device_id: index, subsys_id: 0, software, memory: 0, driver: String::new() };
+    let a = |index, name: &str, vendor_id, software| DxgiAdapter { index, name: name.into(), vendor_id, device_id: index, subsys_id: 0, software, memory: 0, luid: index as u64, driver: String::new() };
     let all = [
         a(0, "Intel(R) UHD Graphics 770", 0x8086, false),
         a(1, "NVIDIA GeForce RTX 4070 Laptop GPU", 0x10DE, false),
@@ -267,7 +267,7 @@ fn image_encoder_tries_only_real_adapters() {
     assert_eq!(idx(candidates(false, true, &all)), Vec::<u32>::new(), "no DirectML (Mac, iPhone, Linux)");
     assert_eq!(idx(candidates(true, true, &all[2..])), Vec::<u32>::new(), "software and virtual adapters only");
     // One card listed three times (a VM's virtual displays): measured once, at its lowest index.
-    let l4 = |index| DxgiAdapter { index, name: "NVIDIA L4".into(), vendor_id: 0x10DE, device_id: 0x27B8, subsys_id: 0x16CA10DE, software: false, memory: 24 << 30, driver: "32.0.15.9686".into() };
+    let l4 = |index| DxgiAdapter { index, name: "NVIDIA L4".into(), vendor_id: 0x10DE, device_id: 0x27B8, subsys_id: 0x16CA10DE, software: false, memory: 24 << 30, luid: index as u64, driver: "32.0.15.9686".into() };
     assert_eq!(idx(candidates(true, true, &[l4(0), l4(1), l4(2)])), [0]);
     let other_driver = DxgiAdapter { driver: "32.0.15.9999".into(), ..l4(1) };
     let less_memory = DxgiAdapter { memory: 16 << 30, ..l4(2) };

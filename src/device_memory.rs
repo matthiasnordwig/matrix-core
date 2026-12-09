@@ -18,7 +18,7 @@
 //! unit-testable.
 //!
 //! [`gpu_dedicated_use`] (Windows): dedicated graphics memory in use now on the adapter that uses
-//! most, by all programs (`\GPU Adapter Memory(*)\Dedicated Usage`) and by this process
+//! most ([`adapter_use`]: on one adapter, by its LUID), by all programs (`\GPU Adapter Memory(*)\Dedicated Usage`) and by this process
 //! (`\GPU Process Memory(pid_<pid>_<adapter>)\Dedicated Usage`), read in one sample. Needed because
 //! Vulkan's memory budget on Windows (AMD, measured) does not shrink when another program holds the card:
 //! with 7.2 GiB taken by a second model llama.cpp still reported the card as free. [`foreign_gpu_use`]
@@ -229,10 +229,10 @@ pub fn pick_gpu_use(adapters: &[(String, u64)], processes: &[(String, u64)], pid
     Some(GpuUse { all: *all, own: own.min(*all) })
 }
 
-/// Dedicated graphics memory in use now, by all programs and by this process (Windows; see the
-/// module comment).
+/// The instances (name, bytes) of `\GPU Adapter Memory(*)\Dedicated Usage` and of
+/// `\GPU Process Memory(*)\Dedicated Usage`, read in one sample (Windows).
 #[cfg(windows)]
-pub fn gpu_dedicated_use() -> Option<GpuUse> {
+fn dedicated_counters() -> Option<(Vec<(String, u64)>, Vec<(String, u64)>)> {
     use windows_sys::Win32::System::Performance::{
         PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW, PDH_FMT_COUNTERVALUE_ITEM_W,
         PDH_FMT_LARGE, PDH_HCOUNTER, PDH_MORE_DATA,
@@ -283,16 +283,52 @@ pub fn gpu_dedicated_use() -> Option<GpuUse> {
             return None;
         }
         let processes = if with_process { read(process).unwrap_or_default() } else { Vec::new() };
-        pick_gpu_use(&read(adapter)?, &processes, std::process::id())
+        Some((read(adapter)?, processes))
     })();
     // SAFETY: closes the query opened above.
     unsafe { PdhCloseQuery(query) };
     used
 }
 
+/// Dedicated graphics memory in use now, by all programs and by this process (Windows; see the
+/// module comment).
+#[cfg(windows)]
+pub fn gpu_dedicated_use() -> Option<GpuUse> {
+    let (adapters, processes) = dedicated_counters()?;
+    pick_gpu_use(&adapters, &processes, std::process::id())
+}
+
+/// Dedicated graphics memory in use now on the adapter with LUID `luid` (`dxgi::DxgiAdapter::luid`),
+/// by all programs and by this process (Windows; elsewhere `None`): what the search model's passages
+/// may take there without pushing another model off the card (`compute::card_room`).
+#[cfg(windows)]
+pub fn adapter_use(luid: u64) -> Option<GpuUse> {
+    let (adapters, processes) = dedicated_counters()?;
+    pick_adapter_use(&adapters, &processes, std::process::id(), luid)
+}
+
 #[cfg(not(windows))]
 pub fn gpu_dedicated_use() -> Option<GpuUse> {
     None
+}
+
+#[cfg(not(windows))]
+pub fn adapter_use(_luid: u64) -> Option<GpuUse> {
+    None
+}
+
+/// [`GpuUse`] of the adapter with LUID `luid` from the counters' instances: the system names them
+/// `luid_0x<high>_0x<low>_phys_<n>` (one per physical part of a linked adapter, summed), this
+/// process's `pid_<pid>_` plus that name. `None` when no instance names the adapter.
+pub fn pick_adapter_use(adapters: &[(String, u64)], processes: &[(String, u64)], pid: u32, luid: u64) -> Option<GpuUse> {
+    let name = format!("luid_0x{:08x}_0x{:08x}_", luid >> 32, luid & 0xffff_ffff);
+    let ours = |instance: &str| instance.to_ascii_lowercase().starts_with(&name);
+    let mut found = adapters.iter().filter(|(n, _)| ours(n)).peekable();
+    found.peek()?;
+    let all: u64 = found.map(|(_, b)| *b).sum();
+    let prefix = format!("pid_{pid}_");
+    let own: u64 = processes.iter().filter(|(n, _)| n.strip_prefix(&prefix).is_some_and(ours)).map(|(_, b)| *b).sum();
+    Some(GpuUse { all, own: own.min(all) })
 }
 
 #[cfg(test)]
@@ -398,6 +434,20 @@ mod tests {
         // Unknown own share (no process counter): 0, the old reading.
         assert_eq!(pick_gpu_use(&adapters, &[], 4711), Some(GpuUse { all: 22 * GIB, own: 0 }));
         assert_eq!(pick_gpu_use(&[], &processes, 4711), None);
+    }
+
+    /// One adapter by its LUID: the integrated unit's own use is its own, not the card's.
+    #[test]
+    fn use_is_read_on_the_adapter_the_luid_names() {
+        let card = "luid_0x00000000_0x0000D1B4_phys_0".to_string();
+        let igpu = "luid_0x00000000_0x0000E2C1_phys_0".to_string();
+        let adapters = vec![(igpu.clone(), GIB / 4), (card.clone(), 22 * GIB)];
+        let processes = vec![(format!("pid_4711_{card}"), 8 * GIB), (format!("pid_4711_{igpu}"), GIB / 8), (format!("pid_47110_{igpu}"), GIB / 8)];
+        assert_eq!(pick_adapter_use(&adapters, &processes, 4711, 0xE2C1), Some(GpuUse { all: GIB / 4, own: GIB / 8 }));
+        assert_eq!(pick_adapter_use(&adapters, &processes, 4711, 0xD1B4), Some(GpuUse { all: 22 * GIB, own: 8 * GIB }));
+        assert_eq!(pick_adapter_use(&adapters, &processes, 4711, 0x1234), None, "no counter names it");
+        let linked = vec![(format!("{}1", &card[..card.len() - 1]), GIB), (card.clone(), 2 * GIB)];
+        assert_eq!(pick_adapter_use(&linked, &[], 4711, 0xD1B4).map(|u| u.all), Some(3 * GIB), "both physical parts");
     }
 
     #[test]

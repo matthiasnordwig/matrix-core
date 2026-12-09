@@ -125,10 +125,9 @@ pub fn rule_unit() -> Unit {
     crate::compute::small_model_unit(metal, &if metal { Vec::new() } else { gpus() })
 }
 
-/// Graphics memory kept free for the desktop and other programs when a model is placed on the
-/// graphics unit ([`fit_to_gpu_memory`], [`context_on_gpu`]); llama.cpp's own tools keep 1 GiB.
-/// Measured against the real use (`handbuch/chat-messungen.md` "Speichergrenze").
-pub const GPU_MARGIN: u64 = 1 << 30;
+/// Graphics memory kept free when a model is placed on the graphics unit: one value for every model
+/// on a card (`compute::card_room`).
+pub use crate::compute::card_room::GPU_MARGIN;
 
 /// Vulkan: fewer layers on the graphics unit where the model plus a context of `n_ctx` tokens
 /// (F16 memory, the largest the chat engine makes) would not fit its free memory, keeping

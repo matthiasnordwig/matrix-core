@@ -20,6 +20,7 @@
 //!
 //! A graphics card the system shows but llama.cpp cannot use (no Vulkan driver): [`driver`].
 
+pub mod card_room;
 pub mod driver;
 pub mod dxgi;
 #[cfg(test)]

@@ -25,6 +25,9 @@ pub struct DxgiAdapter {
     pub software: bool,
     /// Dedicated video memory in bytes.
     pub memory: u64,
+    /// The adapter's LUID (high part << 32 | low part): names it in the system's graphics memory
+    /// counters (`device_memory::adapter_use`).
+    pub luid: u64,
     pub driver: String,
 }
 
@@ -105,6 +108,7 @@ mod windows_dxgi {
                 subsys_id: desc.SubSysId,
                 software: desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0,
                 memory: desc.DedicatedVideoMemory as u64,
+                luid: ((desc.AdapterLuid.HighPart as u32 as u64) << 32) | desc.AdapterLuid.LowPart as u64,
                 driver,
             });
         }
