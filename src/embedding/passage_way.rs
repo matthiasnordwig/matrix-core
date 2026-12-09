@@ -21,7 +21,9 @@
 //!   CPU; a class it ran asks at most every [`RECHECK`] and only leaves a full card. The sessions
 //!   live in [`CARD`] (`card_sessions.rs`), so a model loading onto the card takes them away, also
 //!   one loading meanwhile (its stand). A measurement cut short by room is held for the program run
-//!   until the next length fits ([`room_for_more`], services at the start of an embedding run).
+//!   until the next length fits ([`room_for_more`], services at the start of an embedding run). Short of
+//!   room, this app's idle card models give way first where that makes it (`CardModels::free_idle`, services
+//!   `model_residency/cards.rs`: a chat model resting after a question, never one answering).
 //! - **Warm-up**: the CPU starts with the first adapter that loads. Each side runs once, untimed, at one token less than the shortest
 //!   length: DirectML fuses its graph for that one shape only, so the timed runs get what every
 //!   further passage of another length gets; that first graphics run may take
@@ -56,7 +58,7 @@ use super::card_sessions::Sessions;
 use super::graphics_way::{run_within, Events, Start, WayEvent};
 use super::onnx::OrtEmbedder;
 pub(crate) use super::passage_walk::walk;
-use crate::compute::card_room::{card_step, need_for, next_fits, room, without_churn, CardNeed, CardNow, CardStep, GPU_MARGIN};
+use crate::compute::card_room::{card_step, need_for, next_fits, room, short_by, without_churn, CardNeed, CardNow, CardStep, GPU_MARGIN};
 use crate::compute::dxgi::DxgiAdapter;
 use crate::compute::{after_failure, ladder, passage_class, passage_on_card};
 use crate::db::models::EmbeddingModel;
@@ -100,6 +102,8 @@ struct State {
     reloads: Vec<(usize, u32)>,
     /// When the room was last asked ([`RECHECK`]).
     checked: Option<Instant>,
+    /// When this app's idle models were last asked to give way ([`RECHECK`]).
+    asked_idle: Option<Instant>,
 }
 
 /// How often a passage of a length class the loaded session already ran asks the room again. Such a
@@ -110,8 +114,14 @@ struct State {
 /// milliseconds up.
 const RECHECK: Duration = Duration::from_secs(1);
 
-/// This app's models about to load onto a card, in bytes (services `model_residency`).
-pub type Planned = Arc<dyn Fn() -> u64 + Send + Sync>;
+/// This app's models on the cards (services `model_residency`).
+pub struct CardModels {
+    /// Bytes of those about to load onto a card: not free for the passages, the card does not show them yet.
+    pub planned: Box<dyn Fn() -> u64 + Send + Sync>,
+    /// Frees idle ones (no answer or other work under way) so `missing` more bytes are free, only where their bytes
+    /// — at most `own`, this process's use on the card — cover it; whether any left.
+    pub free_idle: Box<dyn Fn(u64, u64) -> bool + Send + Sync>,
+}
 
 /// The search model for passages: the shared CPU session plus, where measured faster, a session
 /// on one DirectML adapter (in [`CARD`] under `id`) for passages from a length on.
@@ -121,7 +131,7 @@ pub struct PassageEmbedder {
     adapters: Vec<DxgiAdapter>,
     state: Mutex<State>,
     events: Option<Events>,
-    planned: Planned,
+    models: CardModels,
     /// The model's files on disk: an adapter with less memory of its own computes from main memory.
     weights: u64,
     id: u64,
@@ -147,7 +157,7 @@ fn timed<T>(run: impl FnOnce() -> Result<T>) -> Result<(f64, T)> {
 
 /// `adapter`'s memory now for the passages: the system's counters, else DXGI's budget, else no
 /// room (`compute::card_room`); `room` `None` for a unit computing from main memory (its own memory
-/// smaller than the model's files, `weights`). `planned`: [`Planned`]'s bytes.
+/// smaller than the model's files, `weights`). `planned`: `CardModels::planned`.
 fn card_now(adapter: &DxgiAdapter, weights: u64, planned: u64) -> CardNow {
     let (own, room_now) = match crate::device_memory::adapter_use(adapter.luid) {
         Some(used) => (used.own, room(adapter.memory, used.all, GPU_MARGIN, planned)),
@@ -167,35 +177,36 @@ fn weights_of(model_path: Option<&str>) -> u64 {
 
 /// Whether a measurement cut short by room (`WayEvent::Chosen` `cramped`) could now go further
 /// with what it measured (`need`; `compute::card_room::next_fits`): on `chosen`, with the CPU chosen
-/// on any of `adapters`. Asked at the start of an embedding run (services).
-pub fn room_for_more(model_path: &str, adapters: &[DxgiAdapter], chosen: Option<u32>, need: Option<&CardNeed>, planned: u64) -> bool {
+/// on any of `adapters`, the bytes of this app's idle models on the cards (`idle`, at most this process's use) counted
+/// free — the measurement frees them when it needs them. Asked at the start of an embedding run (services).
+pub fn room_for_more(model_path: &str, adapters: &[DxgiAdapter], chosen: Option<u32>, need: Option<&CardNeed>, planned: u64, idle: u64) -> bool {
     let weights = weights_of(Some(model_path));
-    adapters.iter().filter(|a| chosen.is_none_or(|c| c == a.index)).any(|a| match card_now(a, weights, planned).room {
-        Some(room) => next_fits(need, weights, room),
-        None => false,
+    adapters.iter().filter(|a| chosen.is_none_or(|c| c == a.index)).any(|a| match card_now(a, weights, planned) {
+        CardNow { own, room: Some(room) } => next_fits(need, weights, room.saturating_add(idle.min(own))),
+        CardNow { room: None, .. } => false,
     })
 }
 
 impl PassageEmbedder {
     /// `cpu`: the model's loaded CPU session (shared with questions); `adapters`: the DirectML
     /// adapters to measure or use (`compute::dxgi::candidates`; empty: always the CPU); `need`: the
-    /// kept adapter's measured memory (with [`Start::Graphics`]); `planned`: [`Planned`]. A card's
+    /// kept adapter's measured memory (with [`Start::Graphics`]); `models`: [`CardModels`]. A card's
     /// session loads when a passage needs it, not here.
-    pub fn new(cpu: Arc<OrtEmbedder>, model: &EmbeddingModel, adapters: Vec<DxgiAdapter>, start: Start, need: Option<CardNeed>, planned: Planned, events: Option<Events>) -> Self {
+    pub fn new(cpu: Arc<OrtEmbedder>, model: &EmbeddingModel, adapters: Vec<DxgiAdapter>, start: Start, need: Option<CardNeed>, models: CardModels, events: Option<Events>) -> Self {
         let weights = weights_of(model.model_path.as_deref());
         let measure = start == Start::Measure && !adapters.is_empty();
         let graphics = match start {
             Start::Graphics { adapter, from_tokens } => Some(Graphics { adapter, from_tokens }),
             _ => None,
         };
-        let state = State { measure, graphics, need, failures: 0, cpu_classes: Vec::new(), ran: Vec::new(), reloads: Vec::new(), checked: None };
-        Self { cpu, model: model.clone(), adapters, state: Mutex::new(state), events, planned, weights, id: next_id() }
+        let state = State { measure, graphics, need, failures: 0, cpu_classes: Vec::new(), ran: Vec::new(), reloads: Vec::new(), checked: None, asked_idle: None };
+        Self { cpu, model: model.clone(), adapters, state: Mutex::new(state), events, models, weights, id: next_id() }
     }
 
     /// Adapter `a`'s memory now for the passages ([`card_now`]).
     fn card_now(&self, a: u32) -> Option<CardNow> {
         let adapter = self.adapters.iter().find(|x| x.index == a)?;
-        Some(card_now(adapter, self.weights, (self.planned)()))
+        Some(card_now(adapter, self.weights, (self.models.planned)()))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -248,20 +259,31 @@ impl PassageEmbedder {
         }
         let now = self.card_now(adapter);
         state.checked = Some(Instant::now());
-        let need = state.need.as_ref().filter(|n| !n.at.is_empty());
-        let (step, fresh) = match (now.and_then(|c| c.room), need) {
-            (None, _) => (if held.is_some() { CardStep::Run } else { CardStep::Load }, None),
+        let need = state.need.clone().filter(|n| !n.at.is_empty());
+        let need = need.as_ref();
+        let step_at = |now: Option<CardNow>| match (now.and_then(|c| c.room), need) {
+            (None, _) => (if held.is_some() { CardStep::Run } else { CardStep::Load }, None, 0),
             // A card with no measured need: nothing known to keep clear of.
-            (Some(_), None) => (CardStep::Cpu, None),
+            (Some(_), None) => (CardStep::Cpu, None, 0),
             (Some(room), Some(need)) => match need_for(need, tokens) {
                 // Longer than any length that fitted while measuring.
-                None => (CardStep::CpuKeep, None),
+                None => (CardStep::CpuKeep, None, 0),
                 Some(bytes) => {
                     let grown = held.zip(now).map(|(before, now)| now.own.saturating_sub(before));
-                    (card_step(bytes, need.after_load, grown, Some(room)), Some((bytes, need.after_load)))
+                    let short = short_by(bytes, need.after_load, grown, Some(room));
+                    (card_step(bytes, need.after_load, grown, Some(room)), Some((bytes, need.after_load)), short)
                 }
             },
         };
+        let (mut step, mut fresh, short) = step_at(now);
+        // Short of room: this app's idle models (no answer under way) give way where their bytes cover it, at most
+        // once a [`RECHECK`]; the room is read anew.
+        if short > 0 && state.asked_idle.is_none_or(|t| t.elapsed() >= RECHECK) {
+            state.asked_idle = Some(Instant::now());
+            if (self.models.free_idle)(short, now.map_or(0, |c| c.own)) {
+                (step, fresh, _) = step_at(self.card_now(adapter));
+            }
+        }
         let at = state.reloads.iter().position(|(c, _)| *c == class).unwrap_or_else(|| {
             state.reloads.push((class, 0));
             state.reloads.len() - 1
@@ -386,6 +408,7 @@ impl PassageEmbedder {
                 }
             },
             &mut |a| self.card_now(a),
+            &mut |_, missing, own| (self.models.free_idle)(missing, own),
             self.weights,
         );
         state.ran.clear();

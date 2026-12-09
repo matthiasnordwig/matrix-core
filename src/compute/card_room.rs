@@ -157,6 +157,15 @@ pub fn card_step(need: u64, after_load: u64, held: Option<u64>, room: Option<u64
     }
 }
 
+/// Bytes the room lacks for [`card_step`] to run the passage on the card (0: it does, or no room applies): what this
+/// app's idle models would have to give back first (services `model_residency::free_idle_on_cards`).
+pub fn short_by(need: u64, after_load: u64, held: Option<u64>, room: Option<u64>) -> u64 {
+    match (card_step(need, after_load, held, room), room) {
+        (CardStep::Cpu, Some(room)) => need.saturating_sub(room.saturating_add(held.unwrap_or(0))),
+        _ => 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,6 +194,23 @@ mod tests {
         // An integrated unit computes from main memory: no card room applies.
         assert_eq!(card_step(need, after_load, None, None), CardStep::Load);
         assert_eq!(card_step(need, after_load, Some(9 * GB), None), CardStep::Run);
+    }
+
+    /// What idle models of this app would have to give back: exactly the gap to a load (or a run on the held session),
+    /// nothing where the passage runs anyway or no card room applies.
+    #[test]
+    fn the_room_lacks_exactly_the_gap_to_the_card() {
+        let (after_load, need) = (GB, 3 * GB);
+        assert_eq!(short_by(need, after_load, None, Some(10 * GB)), 0, "a free card");
+        assert_eq!(short_by(need, after_load, None, Some(GB / 2)), need - GB / 2, "an idle chat model holds the card");
+        assert_eq!(short_by(need, after_load, Some(2 * GB), Some(0)), GB, "the held session's own bytes count");
+        assert_eq!(short_by(need, after_load, None, None), 0, "an integrated unit");
+        for room in [0, GB / 3, GB, 2 * GB, 3 * GB] {
+            for held in [None, Some(GB), Some(2 * GB)] {
+                let gap = short_by(need, after_load, held, Some(room));
+                assert_ne!(card_step(need, after_load, held, Some(room + gap)), CardStep::Cpu, "{room} {held:?}");
+            }
+        }
     }
 
     /// Room for a passage only with a fresh session: twice in a row, then the CPU until it fits.

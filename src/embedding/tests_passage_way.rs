@@ -60,13 +60,17 @@ struct Memory {
     peak: u64,
     /// The session grew while the card was full (`total` less the margin).
     pushed: bool,
+    /// Of `other`, this app's idle models: they give way when that covers what is missing.
+    idle: u64,
+    /// How often they gave way.
+    freed: u32,
 }
 
 const GB: u64 = 1 << 30;
 
 impl Memory {
     fn card(other: u64) -> Self {
-        Memory { total: 24 * GB, other, other_after: None, load: GB, work: |n| (n * n) as u64 * 64, counters: true, shared: false, own: 0, peak: 0, pushed: false }
+        Memory { total: 24 * GB, other, other_after: None, load: GB, work: |n| (n * n) as u64 * 64, counters: true, shared: false, own: 0, peak: 0, pushed: false, idle: 0, freed: 0 }
     }
 
     fn none() -> Self {
@@ -151,6 +155,16 @@ fn walked_on(units: &[Option<Fake>], cpu_fails_at: &[usize], mem: Memory) -> (Ou
                 m.other = other;
             }
             m.counters.then(|| CardNow { own: m.own, room: (!m.shared).then(|| room(m.total, m.own + m.other, GPU_MARGIN, 0)) })
+        },
+        &mut |_, missing, _| {
+            let mut m = mem.borrow_mut();
+            let covers = m.idle > 0 && m.idle >= missing;
+            if covers {
+                m.other -= m.idle;
+                m.idle = 0;
+                m.freed += 1;
+            }
+            covers
         },
         load_need,
     );
@@ -305,7 +319,7 @@ fn real_model_passages_match_the_cpu_on_the_measured_way() {
 
     use super::graphics_way::{Events, Start, WayEvent};
     use super::onnx::OrtEmbedder;
-    use super::passage_way::PassageEmbedder;
+    use super::passage_way::{CardModels, PassageEmbedder};
     use crate::compute::dxgi::{self, DxgiAdapter};
     use crate::compute::MIN_COSINE;
     use crate::embedding::QueryEmbedder;
@@ -347,7 +361,7 @@ fn real_model_passages_match_the_cpu_on_the_measured_way() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let s = seen.clone();
     let events: Events = Arc::new(move |e| s.lock().unwrap().push(e));
-    let passages = PassageEmbedder::new(cpu.clone(), &model, adapters, Start::Measure, None, Arc::new(|| 0), Some(events));
+    let passages = PassageEmbedder::new(cpu.clone(), &model, adapters, Start::Measure, None, CardModels { planned: Box::new(|| 0), free_idle: Box::new(|_, _| false) }, Some(events));
     let line = "fn main() { let total: u64 = (1..=10).map(|x| x * x).sum(); println!(\"{total}\"); }\n";
     for text in ["Kurze Passage über Kreditrisiken.".to_string(), line.repeat(20), line.repeat(200)] {
         let want = cpu.embed_query(&model, &text).unwrap();
@@ -496,4 +510,33 @@ fn an_integrated_unit_has_no_card_room() {
     let (got, seen) = walked_on(&[card(20.0, 0.01)], &[], Memory { shared: true, ..Memory::card(23 * GB) });
     assert_eq!(got.unwrap().0, Some((0, 512)));
     assert_eq!(seen.card_need.unwrap().at.len(), 8, "its memory measured all the same");
+}
+
+/// This app's idle chat model gives way to the measurement only where the passages do not fit without and do with it:
+/// a free card, a chat model that fits beside, one too small to make the difference and an integrated unit free
+/// nothing; an idle one holding almost all goes, and every length is measured without pushing anything off.
+#[test]
+fn an_idle_chat_model_gives_way_only_where_the_passages_then_fit() {
+    let fast = || card(20.0, 0.01);
+    let idle = |other: u64, idle: u64| Memory { idle, ..Memory::card(other) };
+    // Almost all held by an idle chat model: it goes, the long lengths are measured.
+    let (got, seen) = walked_on(&[fast()], &[], idle(22 * GB + GB / 2, 22 * GB));
+    let (choice, reason, _) = got.unwrap();
+    assert_eq!((choice, seen.mem.freed), (Some((0, 512)), 1), "{reason}");
+    assert_eq!(seen.card_need.unwrap().at.len(), 8, "{reason}");
+    assert!(!seen.cramped && !seen.mem.pushed, "{reason}");
+    // A free card, or a chat model that fits beside the passages: nothing freed.
+    for other in [2 * GB, 10 * GB] {
+        let (_, seen) = walked_on(&[fast()], &[], idle(other, other));
+        assert_eq!((seen.mem.freed, seen.cramped), (0, false), "{other}");
+    }
+    // The chat model answers (not idle), or what is idle would not make the room: nothing freed, the CPU's.
+    for (other, spare) in [(22 * GB + GB / 2, 0), (22 * GB + GB / 2, GB / 4)] {
+        let (got, seen) = walked_on(&[fast()], &[], idle(other, spare));
+        assert_eq!((got.unwrap().0, seen.mem.freed), (None, 0));
+        assert!(seen.cramped);
+    }
+    // An integrated unit computes from main memory: no card room, nothing to free.
+    let (_, seen) = walked_on(&[fast()], &[], Memory { shared: true, ..idle(23 * GB, 23 * GB) });
+    assert_eq!(seen.mem.freed, 0);
 }

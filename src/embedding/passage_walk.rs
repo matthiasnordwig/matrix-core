@@ -35,6 +35,24 @@ type Ran = (f64, Vec<f32>);
 /// A graphics run: session, tokens, time limit (ms) → its time and vector, `None` = stopped.
 type GraphicsRun<'a, G> = &'a mut dyn FnMut(&G, usize, f64) -> Result<Option<Ran>>;
 
+/// Adapter `a`'s memory now (`None`: no counters, no limits).
+type Card<'a> = &'a mut dyn FnMut(u32) -> Option<CardNow>;
+
+/// This app's idle models give way on adapter `a` for `missing` more bytes (`own`: this process's use on it), where
+/// their bytes cover that (services `model_residency::free_idle_on_cards`); whether any left.
+pub(crate) type FreeIdle<'a> = &'a mut dyn FnMut(u32, u64, u64) -> bool;
+
+/// Adapter `a`'s room for `bound` more bytes: what is free now, or — short — after this app's idle models gave way
+/// (`free`), read anew. `None`: no limits.
+fn room_for(card: Card<'_>, free: FreeIdle<'_>, a: u32, bound: u64) -> Option<u64> {
+    let now = card(a)?;
+    let room = now.room?;
+    if room >= bound || !free(a, bound - room, now.own) {
+        return Some(room);
+    }
+    card(a).and_then(|c| c.room)
+}
+
 /// The CPU's run per length, at most once (`None`: it failed, noted).
 struct CpuRuns<'a> {
     run: &'a mut dyn FnMut(usize) -> Result<Ran>,
@@ -63,15 +81,16 @@ impl CpuRuns<'_> {
 /// from the longest length that fitted down to the first it loses at, with the runs already made. `cpu(n)`: the CPU's time (ms) and vector for an
 /// input of `n` tokens; `load(a)`: a session on adapter `a`; `graphics(g, n, limit_ms)`: its time and
 /// vector, `None` = stopped at the limit; `card(a)`: adapter `a`'s memory now (`None`: no counters,
-/// no limits); `load_need`: what a session takes on loading (the model's files), no load without
-/// that room. Module doc.
+/// no limits); `free`: [`FreeIdle`], asked before a load or a length would be cut short by the room; `load_need`:
+/// what a session takes on loading (the model's files), no load without that room. Module doc.
 pub(crate) fn walk<G>(
     lengths: &[usize],
     adapters: &[(u32, String)],
     cpu: &mut dyn FnMut(usize) -> Result<Ran>,
     load: &mut dyn FnMut(u32) -> Result<G>,
     graphics: GraphicsRun<'_, G>,
-    card: &mut dyn FnMut(u32) -> Option<CardNow>,
+    card: Card<'_>,
+    free: FreeIdle<'_>,
     load_need: u64,
 ) -> Result<Walked> {
     let Some(&bottom) = lengths.last() else {
@@ -95,13 +114,12 @@ pub(crate) fn walk<G>(
             notes.push(format!("adapter {a} ({name}): not measured, adapter {} already beats the CPU", t.graphics.adapter));
             continue;
         }
-        let before = card(*a);
-        if let Some(room) = before.and_then(|c| c.room).filter(|room| *room < load_need) {
+        if let Some(room) = room_for(card, free, *a, load_need).filter(|room| *room < load_need) {
             notes.push(format!("adapter {a} ({name}): {} MB free on the card, the model needs {} MB", room >> 20, load_need >> 20));
             cramped = true;
             continue;
         }
-        let before = before.map(|c| c.own);
+        let before = card(*a).map(|c| c.own);
         let g = match load(*a) {
             Ok(g) => g,
             Err(e) => {
@@ -110,10 +128,10 @@ pub(crate) fn walk<G>(
                 continue;
             }
         };
-        let grown = |card: &mut dyn FnMut(u32) -> Option<CardNow>| before.and_then(|b| card(*a).map(|c| c.own.saturating_sub(b)));
+        let grown = |card: Card<'_>| before.and_then(|b| card(*a).map(|c| c.own.saturating_sub(b)));
         // `room`: the next run may grow the session by `bound` bytes; false (noted) if that does
-        // not fit what is free on the card now. Without counters: no limits.
-        let fits = |card: &mut dyn FnMut(u32) -> Option<CardNow>, n: usize, bound: u64, notes: &mut Vec<String>| match card(*a).and_then(|c| c.room) {
+        // not fit what is free on the card now, idle models of this app gone. Without counters: no limits.
+        let fits = |card: Card<'_>, free: FreeIdle<'_>, n: usize, bound: u64, notes: &mut Vec<String>| match room_for(card, free, *a, bound) {
             Some(room) if bound > room => {
                 notes.push(format!("adapter {a}: {n} tokens may need {} MB more, {} MB free on the card", bound >> 20, room >> 20));
                 false
@@ -133,7 +151,7 @@ pub(crate) fn walk<G>(
             }
         };
         let (first_limit, _) = graphics_limits(first_ms);
-        if after_load.is_some_and(|after| !fits(card, warm, probe_growth(&[], warm, after), &mut notes)) {
+        if after_load.is_some_and(|after| !fits(card, free, warm, probe_growth(&[], warm, after), &mut notes)) {
             cramped = true;
             continue;
         }
@@ -165,7 +183,7 @@ pub(crate) fn walk<G>(
             let mut too_long = None;
             for &n in mine.iter().rev() {
                 let bound = probe_growth(&points, n, after);
-                if !fits(card, n, bound, &mut notes) {
+                if !fits(card, free, n, bound, &mut notes) {
                     too_long = Some(n);
                     cramped = true;
                     break;
