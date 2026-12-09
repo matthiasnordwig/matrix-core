@@ -491,17 +491,30 @@ fn the_pc_beside_a_chat_model_measures_the_long_lengths() {
     assert!(!seen.mem.pushed && !seen.cramped, "{reason}");
 }
 
-/// The load's pool takes the short runs (no growth seen), the real need jumps at 1 024 tokens past
-/// the bound (the load's size): that length is kept, longer ones are not measured, not kept.
+/// The load's pool takes the short runs (no growth seen), the real need jumps at 1 024 tokens past the bound (the
+/// load's size) but still fits the room on the card: nothing was pushed off, the measurement holds and goes on
+/// (Nvidia L4: 7,712 MB grown against 7,650 MB expected was measured anew at every start).
 #[test]
-fn a_run_grown_past_its_bound_stops_the_longer_lengths() {
+fn a_run_past_its_bound_that_fitted_the_room_holds() {
     let mem = Memory { work: |n| if n < 1024 { 0 } else { 3 * GB }, ..Memory::card(2 * GB) };
     let (got, seen) = walked_on(&[card(20.0, 0.01)], &[], mem);
     let (_, reason, _) = got.unwrap();
-    assert!(reason.contains("1024 tokens grew 3072 MB, more than the 1024 MB expected"), "{reason}");
+    assert!(!reason.contains("more than the"), "{reason}");
+    assert!(seen.calls.iter().any(|c| c.1 > 1024), "longer lengths measured: {reason}");
+    assert!(!seen.outgrew && !seen.cramped && !seen.mem.pushed, "{reason}");
+}
+
+/// The jump at 1 024 tokens is larger than the room the card had: something was pushed off, that length is kept,
+/// longer ones are not measured, and the measurement holds for this program run only.
+#[test]
+fn a_run_grown_past_the_room_stops_the_longer_lengths() {
+    let mem = Memory { work: |n| if n < 1024 { 0 } else { 6 * GB }, ..Memory::card(20 * GB) };
+    let (got, seen) = walked_on(&[card(20.0, 0.01)], &[], mem);
+    let (_, reason, _) = got.unwrap();
+    assert!(reason.contains("1024 tokens grew 6144 MB, more than the 1024 MB expected"), "{reason}");
     assert!(seen.calls.iter().all(|c| c.1 <= 1024), "{reason}");
     assert_eq!(seen.card_need.unwrap().at.last().map(|x| x.0), Some(1024));
-    assert!(seen.outgrew && !seen.cramped && !seen.mem.pushed, "outgrown, not short of room: {reason}");
+    assert!(seen.outgrew, "{reason}");
 }
 
 /// An integrated unit computes from main memory: no card room, every length measured.

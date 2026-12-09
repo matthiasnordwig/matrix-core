@@ -3,7 +3,7 @@
 //! (`tests_passage_way.rs`). What is measured and why: `passage_way.rs` module doc; the card's
 //! memory: `compute::card_room`.
 
-use crate::compute::card_room::{probe_growth, CardNeed, CardNow};
+use crate::compute::card_room::{grew_past, probe_growth, CardNeed, CardNow};
 use crate::compute::{graphics_limits, pick_by_length, wins, GraphicsTry, LengthTry, SAME_VECTORS};
 use crate::db::embeddings::cosine;
 use crate::{CoreError, Result};
@@ -184,16 +184,18 @@ pub(crate) fn walk<G>(
             let mut too_long = None;
             for &n in mine.iter().rev() {
                 let bound = probe_growth(&points, n, after);
-                if !fits(card, free, n, bound, &mut notes) {
+                let room = room_for(card, free, *a, bound);
+                if let Some(short) = room.filter(|room| bound > *room) {
+                    notes.push(format!("adapter {a}: {n} tokens may need {} MB more, {} MB free on the card", bound >> 20, short >> 20));
                     too_long = Some(n);
                     cramped = true;
                     break;
                 }
                 let r = graphics(&g, n, first_limit).map_err(|e| e.to_string());
                 let held = grown(card).unwrap_or(last.1).max(last.1);
-                // Grown past its bound (e.g. the load's pool took the short runs, the real need
-                // starts here): the next bound would rest on too little, longer lengths stay off.
-                if held - last.1 > bound {
+                // Grown past what fitted (e.g. the load's pool took the short runs, the real need starts here):
+                // something may have been pushed off, longer lengths stay off (`card_room::grew_past`).
+                if grew_past(held - last.1, bound, room, &points) {
                     notes.push(format!("adapter {a}: {n} tokens grew {} MB, more than the {} MB expected; longer lengths not measured", (held - last.1) >> 20, bound >> 20));
                     too_long = Some(n + 1);
                     outgrew = true;
