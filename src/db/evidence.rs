@@ -322,8 +322,11 @@ impl Database {
         Ok(())
     }
 
-    /// Files present with a hash and no proof yet, at most `limit`: places of documents (finished reading, not missing)
-    /// whose document links no row of that content, and hashed files without reader whose content has no row at all.
+    /// Files present with a hash and no proof yet, at most `limit`: places of documents (read, not missing) whose
+    /// document links no row of that content, and hashed files without reader whose content has no row at all. A place
+    /// still `pending` (a folder update confirms its documents only when the whole job ends, hours for a large folder)
+    /// counts at once — its bytes were hashed while reading; only one replacing a document at the same path waits for
+    /// the job, which hands the old proofs over (`replace_document_by`), so it is noted as `changed`.
     /// A document never takes the row of a copy elsewhere (other path, device or place): a case and its report show
     /// the path, device and place of the document's own row (Fable on AP8); the same file in another collection
     /// shares its row (`enqueue` links it, [`Self::evidence_same_file`]). Files of the collections `skip` (their files
@@ -332,7 +335,9 @@ impl Database {
         let mut stmt = self.conn.prepare(
             "SELECT document_id, context_id, root_id, path, sha256, byte_size FROM (
                  SELECT s.document_id, s.context_id, s.root_id, s.path, s.sha256, s.byte_size, 0 AS k, s.id AS o FROM source_files s
-                 WHERE s.pending = 0 AND s.missing_since IS NULL AND s.sha256 <> ''
+                 WHERE s.missing_since IS NULL AND s.sha256 <> ''
+                   AND (s.pending = 0 OR NOT EXISTS (SELECT 1 FROM source_files r
+                                                     WHERE r.context_id = s.context_id AND r.path = s.path AND r.pending = 0))
                  UNION ALL
                  SELECT NULL, h.context_id, h.root_id, h.path, h.sha256, h.byte_size, 1, h.id FROM hashed_files h
                  WHERE h.missing_since IS NULL AND h.sha256 <> '') c

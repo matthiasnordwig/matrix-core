@@ -332,6 +332,29 @@ fn candidates_are_files_with_a_hash_and_no_proof() {
     assert_eq!(db.evidence_candidates(10, &[], &[]).unwrap().iter().map(|c| c.path.as_str()).collect::<Vec<_>>(), vec!["/a/y.bin"]);
 }
 
+/// A file read by a folder update that is still running (its place `pending` until the whole job ends, hours for a
+/// large folder) is a candidate as soon as it is read: its bytes were hashed while reading, so the stamp need not wait
+/// for the job (reported on the PC 2026-12-09: 1 252 files read, none noted for hours, and an interrupted job started
+/// over). A file read again in place of an older document at the same path still waits for the job, which hands the
+/// old proofs over and marks it `changed`.
+#[test]
+fn a_file_being_read_is_a_candidate_unless_it_replaces_one() {
+    let db = Database::open_in_memory().unwrap();
+    let ctx = context(&db, "c");
+    let (old, fresh, again) = (document(&db, ctx, "old.txt"), document(&db, ctx, "new.txt"), document(&db, ctx, "old2.txt"));
+    let (entry1, entry2) = (document(&db, ctx, "z/1.txt"), document(&db, ctx, "z/2.txt"));
+    place(&db, old, ctx, "/a/old.txt", 1, false);
+    place(&db, fresh, ctx, "/a/new.txt", 2, true);
+    place(&db, again, ctx, "/a/old.txt", 3, true);
+    // a new zip: its documents share the path and wait for nothing but each other
+    place(&db, entry1, ctx, "/a/z.zip", 4, true);
+    place(&db, entry2, ctx, "/a/z.zip", 5, true);
+    let docs = |db: &Database| db.evidence_candidates(10, &[], &[]).unwrap().into_iter().map(|c| c.document_id).collect::<Vec<_>>();
+    assert_eq!(docs(&db), vec![Some(old), Some(fresh), Some(entry1), Some(entry2)], "new files at once, the replacing version not yet");
+    db.confirm_pending_sources(ctx, &[again]).unwrap();
+    assert_eq!(docs(&db), vec![Some(old), Some(fresh), Some(again), Some(entry1), Some(entry2)], "the replacing version once the job confirmed it");
+}
+
 /// A collection whose files are not stamped by themselves gives no candidates (files without reader neither), except
 /// a document asked for by itself; the other collections are untouched.
 #[test]
