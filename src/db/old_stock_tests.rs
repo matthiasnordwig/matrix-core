@@ -25,6 +25,10 @@ const EXPECTED: &[(&str, &str, &str)] = &[
     ("ontology_parked_chunks", "*", "as ontology_parked_documents"),
     ("ontology_parked_evidence", "*", "as ontology_parked_documents"),
     ("evidence", "document_id", "schema_v94: a row's documents moved to `evidence_documents` (`evidence_documents_tests.rs`)"),
+    ("evidence_cases", "transaction_id", "schema_v96: moved into `purchases` (`evidence_tests.rs`)"),
+    ("evidence_cases", "receipt", "schema_v96: moved into `purchases` (`evidence_tests.rs`)"),
+    ("evidence_cases", "paid_at", "schema_v96: moved into `purchases` (`evidence_tests.rs`)"),
+    ("evidence_cases", "paid_items", "schema_v96: moved into `purchases` (`evidence_tests.rs`)"),
 ];
 
 type Rows = BTreeMap<i64, BTreeMap<String, Value>>;

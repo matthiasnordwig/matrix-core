@@ -1,4 +1,4 @@
-//! CRUD for `evidence_cases` (schema_v92) as far as the purchase ledger needs it (`handbuch/kauf.md`): a case by its
+//! CRUD for `evidence_cases` (schema_v92, purchases each on their own v96) as far as the purchase ledger needs it (`handbuch/kauf.md`): a case by its
 //! UUID with its paid fields, all cases, saving the paid fields; the author's note (schema_v93). Title and note are
 //! sealed with the fixed evidence key; the paid fields stay open (the receipt is Apple's signed JWS, checked again
 //! wherever it is used). Items, reports, listing: `evidence_case_items.rs`.
@@ -10,31 +10,14 @@ use super::models::{CaseNote, CasePaidRow};
 use super::{Database, Result};
 use crate::evidence::keys::EvidenceKeys;
 
-const PAID_COLUMNS: &str = "uuid, paid, transaction_id, receipt, paid_at, paid_items, refunded_transactions";
+const PAID_COLUMNS: &str = "uuid, purchases, refunded_transactions";
 
-fn paid_row(r: &rusqlite::Row) -> rusqlite::Result<(CasePaidRow, Option<String>, String)> {
-    Ok((
-        CasePaidRow {
-            uuid: r.get(0)?,
-            paid: r.get(1)?,
-            transaction_id: r.get(2)?,
-            receipt: r.get(3)?,
-            paid_at_ms: r.get(4)?,
-            paid_items: Vec::new(),
-            refunded_transactions: Vec::new(),
-        },
-        r.get(5)?,
-        r.get(6)?,
-    ))
+fn paid_row(r: &rusqlite::Row) -> rusqlite::Result<(String, String, String)> {
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
 }
 
-fn with_lists((mut c, items, refunded): (CasePaidRow, Option<String>, String)) -> Result<CasePaidRow> {
-    c.paid_items = match items {
-        Some(t) => serde_json::from_str(&t)?,
-        None => Vec::new(),
-    };
-    c.refunded_transactions = serde_json::from_str(&refunded)?;
-    Ok(c)
+fn with_lists((uuid, purchases, refunded): (String, String, String)) -> Result<CasePaidRow> {
+    Ok(CasePaidRow { uuid, purchases: serde_json::from_str(&purchases)?, refunded_transactions: serde_json::from_str(&refunded)? })
 }
 
 impl Database {
@@ -80,17 +63,8 @@ impl Database {
                 }
             }
             self.conn.execute(
-                "UPDATE evidence_cases SET paid = ?1, transaction_id = ?2, receipt = ?3, paid_at = ?4, paid_items = ?5,
-                     refunded_transactions = ?6 WHERE uuid = ?7",
-                params![
-                    c.paid,
-                    c.transaction_id,
-                    c.receipt,
-                    c.paid_at_ms,
-                    serde_json::to_string(&c.paid_items)?,
-                    serde_json::to_string(&refunded)?,
-                    c.uuid
-                ],
+                "UPDATE evidence_cases SET paid = ?1, purchases = ?2, refunded_transactions = ?3 WHERE uuid = ?4",
+                params![c.summary(), serde_json::to_string(&c.purchases)?, serde_json::to_string(&refunded)?, c.uuid],
             )?;
             Ok(true)
         })

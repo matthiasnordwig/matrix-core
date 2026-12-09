@@ -117,16 +117,36 @@ pub struct EvidenceCounts {
     pub rounds_failed: i64,
 }
 
-/// The paid fields of a case (`evidence_cases`), the purchase ledger's row.
+/// The paid fields of a case (`evidence_cases`), the purchase ledger's row: its purchases each on their own (v96).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CasePaidRow {
     pub uuid: String,
-    pub paid: Option<String>,
-    pub transaction_id: Option<String>,
-    pub receipt: Option<String>,
-    pub paid_at_ms: Option<i64>,
-    pub paid_items: Vec<String>,
+    pub purchases: Vec<CasePurchaseRow>,
     pub refunded_transactions: Vec<String>,
+}
+
+/// One purchase of a case (`evidence_cases.purchases`, JSON).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CasePurchaseRow {
+    /// single | subscription | device; `None` = refunded (the receipt stays).
+    pub kind: Option<String>,
+    pub transaction_id: String,
+    /// The receipt (Apple's signed JWS).
+    pub receipt: String,
+    /// Signed purchase date (ms).
+    pub paid_at: Option<i64>,
+    /// SHA-256 of the files this purchase paid.
+    #[serde(default)]
+    pub items: Vec<String>,
+}
+
+impl CasePaidRow {
+    /// `evidence_cases.paid`, the summary for lists: a single or a device purchase still paying first (it goes with
+    /// the case), else a subscription, else none.
+    pub fn summary(&self) -> Option<&str> {
+        let paying = |k: &str| self.purchases.iter().any(|p| p.kind.as_deref() == Some(k));
+        ["single", "device", "subscription"].into_iter().find(|k| paying(k))
+    }
 }
 
 /// A file with a hash and no proof yet (`Database::evidence_candidates`): a place of a document or a hashed file
