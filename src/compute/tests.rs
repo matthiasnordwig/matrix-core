@@ -254,7 +254,7 @@ fn one_failure_keeps_nothing_three_in_a_row_keep_the_cpu() {
 #[test]
 fn image_encoder_tries_only_real_adapters() {
     use crate::compute::dxgi::{candidates, DxgiAdapter};
-    let a = |index, name: &str, vendor_id, software| DxgiAdapter { index, name: name.into(), vendor_id, software, memory: 0, driver: String::new() };
+    let a = |index, name: &str, vendor_id, software| DxgiAdapter { index, name: name.into(), vendor_id, device_id: index, subsys_id: 0, software, memory: 0, driver: String::new() };
     let all = [
         a(0, "Intel(R) UHD Graphics 770", 0x8086, false),
         a(1, "NVIDIA GeForce RTX 4070 Laptop GPU", 0x10DE, false),
@@ -266,6 +266,12 @@ fn image_encoder_tries_only_real_adapters() {
     assert_eq!(idx(candidates(true, false, &all)), Vec::<u32>::new(), "unknown encoder file");
     assert_eq!(idx(candidates(false, true, &all)), Vec::<u32>::new(), "no DirectML (Mac, iPhone, Linux)");
     assert_eq!(idx(candidates(true, true, &all[2..])), Vec::<u32>::new(), "software and virtual adapters only");
+    // One card listed three times (a VM's virtual displays): measured once, at its lowest index.
+    let l4 = |index| DxgiAdapter { index, name: "NVIDIA L4".into(), vendor_id: 0x10DE, device_id: 0x27B8, subsys_id: 0x16CA10DE, software: false, memory: 24 << 30, driver: "32.0.15.9686".into() };
+    assert_eq!(idx(candidates(true, true, &[l4(0), l4(1), l4(2)])), [0]);
+    let other_driver = DxgiAdapter { driver: "32.0.15.9999".into(), ..l4(1) };
+    let less_memory = DxgiAdapter { memory: 16 << 30, ..l4(2) };
+    assert_eq!(idx(candidates(true, true, &[l4(0), other_driver, less_memory])), [0, 1, 2], "same name, other hardware or driver");
 }
 
 /// The lengths the search model's passages are measured at: from the device's longest input
@@ -291,22 +297,40 @@ fn passages_go_to_the_graphics_unit_only_from_the_length_where_it_wins() {
     let card = |adapter: u32, fixed: f64, per: f64, cos: f32| -> Vec<LengthTry> {
         lengths
             .iter()
-            .map(|&t| LengthTry { tokens: t, cpu_ms: cpu(t), graphics: GraphicsTry { adapter, ms: Some(fixed + per * t as f64), cosine: Some(cos) } })
+            .map(|&t| LengthTry { tokens: t, cpu_ms: cpu(t), timed: true, graphics: GraphicsTry { adapter, ms: Some(fixed + per * t as f64), cosine: Some(cos) } })
             .collect()
     };
     let with = |mut v: Vec<LengthTry>, tokens: usize, f: &dyn Fn(&mut GraphicsTry)| {
         v.iter_mut().filter(|t| t.tokens == tokens).for_each(|t| f(&mut t.graphics));
         v
     };
+    let all_failed = |v: Vec<LengthTry>| v.into_iter().map(|mut t| {
+        (t.graphics.ms, t.graphics.cosine) = (None, None);
+        t
+    }).collect::<Vec<_>>();
+    let first_run = |mut v: Vec<LengthTry>, cos: f32| {
+        v.push(LengthTry { tokens: 63, cpu_ms: 0.0, timed: false, graphics: GraphicsTry { adapter: 0, ms: Some(5_000.0), cosine: Some(cos) } });
+        v
+    };
     let both = |a: Vec<LengthTry>, b: Vec<LengthTry>| a.into_iter().chain(b).collect::<Vec<_>>();
-    let cases: Vec<(&str, Vec<LengthTry>, Option<(u32, usize)>)> = vec![
+    type Case = (&'static str, Vec<LengthTry>, Option<(u32, usize)>);
+    let cases: Vec<Case> = vec![
         ("no graphics unit", vec![], None),
         ("card slower at every length", card(0, 5_000.0, 1.0, 1.0), None),
         // 200 ms per call: at 2048 tokens only 1.2x (CPU 270 ms, card 220 ms), from 4096 on clearly.
         ("card faster from a length on", card(0, 200.0, 0.01, 1.0), Some((0, 4096))),
         ("card faster everywhere", card(0, 1.0, 0.001, 1.0), Some((0, 64))),
         ("card faster, other vectors at one length", with(card(0, 1.0, 0.001, 1.0), 256, &|g| g.cosine = Some(0.99)), None),
-        ("card failed at the longest length", with(card(0, 200.0, 0.01, 1.0), 8192, &|g| g.ms = None), None),
+        // Graphics unit first: a failed run is no result, the CPU only by a measured loss.
+        ("measuring failed at the longest length, the card computes", with(card(0, 200.0, 0.01, 1.0), 8192, &|g| (g.ms, g.cosine) = (None, None)), Some((0, 4096))),
+        ("every timed run failed, only the short first run gave the CPU's vectors", first_run(all_failed(card(0, 1.0, 0.001, 1.0)), 1.0), None),
+        // The L4: faster with the CPU's vectors at the longest length, out of graphics memory below.
+        ("out of memory below the length it won at: the card from there", first_run(with(all_failed(card(0, 1.0, 0.001, 1.0)), 8192, &|g| (g.ms, g.cosine) = (Some(280.0), Some(1.0))), 1.0), Some((0, 8192))),
+        ("the card fails everywhere", all_failed(card(0, 1.0, 0.001, 1.0)), None),
+        ("failed runs, the CPU's vectors only where the card was slower: the lengths above", with(all_failed(card(0, 1.0, 0.001, 1.0)), 64, &|g| (g.ms, g.cosine) = (Some(1e9), Some(1.0))), Some((0, 128))),
+        ("failed runs, other vectors in the first run", first_run(all_failed(card(0, 1.0, 0.001, 1.0)), 0.9), None),
+        ("failed above, faster with the CPU's vectors below", with(card(0, 1.0, 0.001, 1.0), 4096, &|g| (g.ms, g.cosine) = (None, None)), Some((0, 64))),
+        ("failed runs below the CPU's vectors: not below them", with(with(card(0, 1.0, 0.001, 1.0), 1024, &|g| (g.ms, g.cosine) = (None, None)), 512, &|g| (g.ms, g.cosine) = (None, None)).into_iter().filter(|t| t.tokens >= 512).collect(), Some((0, 2048))),
         ("stopped at its time limit at the longest length", with(card(0, 200.0, 0.01, 1.0), 8192, &|g| g.cosine = None), None),
         ("a gap: only the lengths above it count", with(card(0, 1.0, 0.001, 1.0), 1024, &|g| g.ms = Some(1e9)), Some((0, 2048))),
         ("integrated unit and card: the one that saves more", both(card(0, 1_000.0, 0.1, 1.0), card(1, 200.0, 0.01, 1.0)), Some((1, 4096))),
@@ -321,9 +345,10 @@ fn passages_go_to_the_graphics_unit_only_from_the_length_where_it_wins() {
 
 proptest::proptest! {
     /// Rules of the passage choice for any measurement: the ladder halves from the longest input and
-    /// never goes below its floor; a chosen adapter took passages only where it won at that length and
-    /// every longer one, and never gave other vectors; with no choice, no adapter won down from the top
-    /// without other vectors.
+    /// never goes below its floor; a chosen adapter takes passages only where it won or was not
+    /// measured (failed run) at that length and every longer one, gave the CPU's vectors somewhere and
+    /// other vectors nowhere; with no choice, every adapter gave other or no equal vectors, or lost a
+    /// measurement at the longest length (the CPU only by a measured loss).
     #[test]
     fn passage_choice_only_takes_lengths_won_from_the_top(
         cap in 1usize..20_000,
@@ -338,21 +363,23 @@ proptest::proptest! {
             if tries.iter().any(|t| t.graphics.adapter == adapter && t.tokens == tokens) {
                 continue;
             }
-            tries.push(LengthTry { tokens, cpu_ms, graphics: GraphicsTry { adapter, ms, cosine } });
+            tries.push(LengthTry { tokens, cpu_ms, timed: true, graphics: GraphicsTry { adapter, ms, cosine } });
         }
         let of = |a: u32| tries.iter().filter(move |t| t.graphics.adapter == a);
         let deviates = |a: u32| of(a).any(|t| t.graphics.cosine.is_some_and(|c| c < SAME_VECTORS));
         let (choice, _) = pick_by_length(&tries);
+        let same = |a: u32| of(a).any(|t| t.graphics.cosine.is_some_and(|c| c >= SAME_VECTORS));
+        let taken = |t: &LengthTry| t.graphics.ms.is_none() || wins(t.cpu_ms, &t.graphics, SAME_VECTORS).0;
         match choice {
             Some((a, from)) => {
-                proptest::prop_assert!(!deviates(a));
+                proptest::prop_assert!(!deviates(a) && same(a));
                 proptest::prop_assert!(of(a).any(|t| t.tokens == from));
-                proptest::prop_assert!(of(a).filter(|t| t.tokens >= from).all(|t| wins(t.cpu_ms, &t.graphics, SAME_VECTORS).0));
+                proptest::prop_assert!(of(a).filter(|t| t.tokens >= from).all(taken), "only lengths won or not measured");
             }
             None => {
                 for a in 0..3 {
                     let top = of(a).max_by_key(|t| t.tokens);
-                    proptest::prop_assert!(deviates(a) || top.is_none_or(|t| !wins(t.cpu_ms, &t.graphics, SAME_VECTORS).0));
+                    proptest::prop_assert!(deviates(a) || !same(a) || top.is_none_or(|t| !taken(t)), "the CPU only by a measured loss");
                 }
             }
         }

@@ -150,7 +150,7 @@ impl Ways {
         let mut tries = Vec::new();
         let mut notes = Vec::new();
         let mut clean = true;
-        let mut sessions: Vec<(u32, Session)> = Vec::new();
+        let mut best: Option<(u32, Session)> = None;
         for a in self.plan.adapters.clone() {
             let what = format!("adapter {} ({})", a.index, a.name);
             let mut session = match self.load_graphics(a.index) {
@@ -182,7 +182,11 @@ impl Ways {
                 Ok(Some(f)) => {
                     let ms = t.elapsed().as_secs_f64() * 1000.0;
                     tries.push(GraphicsTry { adapter: a.index, ms: Some(ms), cosine: Some(cosine(&f, &reference)) });
-                    sessions.push((a.index, session));
+                    // Only the best so far keeps its session: the next adapter may be the same
+                    // card, and two sessions on it can run out of graphics memory.
+                    if pick_graphics(cpu_ms, &tries).0 == Some(a.index) {
+                        best = Some((a.index, session));
+                    }
                 }
                 Ok(None) => tries.push(GraphicsTry { adapter: a.index, ms: Some(timed_ms), cosine: None }),
                 Err(e) => {
@@ -198,7 +202,7 @@ impl Ways {
             reason.push_str("; ");
             reason.push_str(&n);
         }
-        if let Some(session) = chosen.and_then(|c| sessions.into_iter().find(|(i, _)| *i == c)) {
+        if let Some(session) = best.filter(|b| chosen == Some(b.0)) {
             self.graphics = Some((Some(session.0), session.1));
             self.cpu = None;
         }

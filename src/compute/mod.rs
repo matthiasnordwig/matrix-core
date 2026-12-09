@@ -272,23 +272,31 @@ pub fn ladder(cap: usize) -> Vec<usize> {
     out
 }
 
-/// One graphics adapter's timed run of the search model at one input length, beside the CPU's time
-/// for the same input.
+/// One graphics adapter's run of the search model at one input length, beside the CPU's time for
+/// the same input. `timed` false: the untimed first run (DirectML fuses its graph there, `cpu_ms`
+/// unused), whose vectors count all the same.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LengthTry {
     pub tokens: usize,
     pub cpu_ms: f64,
+    pub timed: bool,
     pub graphics: GraphicsTry,
 }
 
 /// The adapter for the search model's passages and the input length (tokens) from which it takes
 /// them, after measuring at several lengths ([`ladder`]); `None` = every passage on the CPU.
-/// Per adapter, from the longest length down, the lengths it [`wins`] at without a gap: the
-/// shortest of them is where it starts (shorter inputs stay on the CPU; the graphics unit's fixed
-/// cost per call weighs more there); vectors must agree to [`SAME_VECTORS`]. An adapter with other
-/// vectors at any length is out; a failed run (load or run) counts as not winning. Of the
-/// rest, the one that saves the most time over the measured lengths it would take; equal → the
-/// lower start. The reason names every try (for the log).
+/// Graphics unit first, the vector space safe:
+/// - An adapter with other vectors in any run (cosine below [`SAME_VECTORS`]) is out, and so is
+///   one that gave the CPU's vectors at no timed length (it did not compute there, e.g. every run
+///   failed; the untimed first run's short input proves nothing for the lengths measured).
+/// - Per adapter, from the longest timed length down, the lengths it [`wins`] at or whose run
+///   failed (no timing is no result: the card is assumed), without a gap of a measured loss (too
+///   slow, stopped at its limit); it starts at the shortest of them, but not below the shortest
+///   timed length with the CPU's vectors (a card that failed below it, e.g. out of graphics memory,
+///   keeps the lengths it computed). Shorter inputs stay on the CPU (the graphics unit's fixed cost
+///   per call weighs more there). None: a measured loss at the longest length — the CPU.
+/// - Of the rest, the one that saves the most time over the measured lengths it would take (a
+///   failed run saves nothing); equal → the lower start. The reason names every try (for the log).
 pub fn pick_by_length(tries: &[LengthTry]) -> (Option<(u32, usize)>, String) {
     let mut adapters: Vec<u32> = Vec::new();
     for t in tries {
@@ -300,22 +308,30 @@ pub fn pick_by_length(tries: &[LengthTry]) -> (Option<(u32, usize)>, String) {
     let mut parts = Vec::new();
     for a in adapters {
         let mut runs: Vec<&LengthTry> = tries.iter().filter(|t| t.graphics.adapter == a).collect();
-        runs.sort_by(|x, y| y.tokens.cmp(&x.tokens));
-        let lengths: Vec<String> = runs.iter().map(|r| format!("{} tokens: {}", r.tokens, wins(r.cpu_ms, &r.graphics, SAME_VECTORS).1)).collect();
+        runs.sort_by_key(|r| std::cmp::Reverse(r.tokens));
+        let lengths: Vec<String> = runs.iter().map(|r| describe(r)).collect();
         let deviates = runs.iter().find(|r| r.graphics.cosine.is_some_and(|c| c < SAME_VECTORS));
-        let verdict = if let Some(r) = deviates {
-            format!("other vectors at {} tokens", r.tokens)
-        } else {
-            let taken: Vec<&&LengthTry> = runs.iter().take_while(|r| wins(r.cpu_ms, &r.graphics, SAME_VECTORS).0).collect();
-            match taken.last() {
-                None => "not faster at the longest length".to_string(),
-                Some(from) => {
-                    let saved: f64 = taken.iter().map(|r| r.cpu_ms - r.graphics.ms.unwrap_or(r.cpu_ms)).sum();
-                    let better = best.is_none_or(|(_, f, s)| saved > s || (saved == s && from.tokens < f));
-                    if better {
-                        best = Some((a, from.tokens, saved));
+        let same_from = runs.iter().filter(|r| r.timed && r.graphics.cosine.is_some_and(|c| c >= SAME_VECTORS)).map(|r| r.tokens).min();
+        let verdict = match (deviates, same_from) {
+            (Some(r), _) => format!("other vectors at {} tokens", r.tokens),
+            (None, None) => "the CPU's vectors at no measured length".to_string(),
+            (None, Some(same_from)) => {
+                let taken: Vec<&&LengthTry> = runs
+                    .iter()
+                    .filter(|r| r.timed)
+                    .take_while(|r| r.graphics.ms.is_none() || wins(r.cpu_ms, &r.graphics, SAME_VECTORS).0)
+                    .collect();
+                match taken.last() {
+                    None => "not faster at the longest length".to_string(),
+                    Some(last) => {
+                        let from = last.tokens.max(same_from);
+                        let saved: f64 = taken.iter().filter(|r| r.tokens >= from).map(|r| r.graphics.ms.map_or(0.0, |ms| r.cpu_ms - ms)).sum();
+                        let better = best.is_none_or(|(_, f, s)| saved > s || (saved == s && from < f));
+                        if better {
+                            best = Some((a, from, saved));
+                        }
+                        format!("from {from} tokens, {saved:.0} ms saved over the measured lengths")
                     }
-                    format!("from {} tokens, {saved:.0} ms saved over the measured lengths", from.tokens)
                 }
             }
         };
@@ -323,6 +339,15 @@ pub fn pick_by_length(tries: &[LengthTry]) -> (Option<(u32, usize)>, String) {
     }
     let reason = if parts.is_empty() { "no graphics adapter to try".to_string() } else { parts.join("; ") };
     (best.map(|(a, from, _)| (a, from)), reason)
+}
+
+fn describe(r: &LengthTry) -> String {
+    match (r.timed, r.graphics.ms, r.graphics.cosine) {
+        (_, None, _) => format!("{} tokens: run failed", r.tokens),
+        (false, _, Some(c)) => format!("{} tokens, first run: cosine {c:.6}", r.tokens),
+        (false, _, None) => format!("{} tokens, first run: not compared", r.tokens),
+        (true, Some(_), _) => format!("{} tokens: {}", r.tokens, wins(r.cpu_ms, &r.graphics, SAME_VECTORS).1),
+    }
 }
 
 /// Graphics failures in a row after which a model stays on the CPU (chat model, image encoder,

@@ -17,6 +17,10 @@ pub struct DxgiAdapter {
     pub index: u32,
     pub name: String,
     pub vendor_id: u16,
+    /// The maker's device and subsystem ids (`DeviceId`, `SubSysId`): with vendor, memory and
+    /// driver the identity of the hardware ([`candidates`]).
+    pub device_id: u32,
+    pub subsys_id: u32,
     /// Microsoft's software renderer (WARP).
     pub software: bool,
     /// Dedicated video memory in bytes.
@@ -34,12 +38,27 @@ impl DxgiAdapter {
 /// The adapters a measured ONNX way tries on DirectML: none without DirectML (`directml`: a Windows
 /// build) or without a model file prepared for it (`prepared`; the search model needs none); else every adapter of a real
 /// maker with its driver — no software renderer, no virtual or server display chip
-/// (`driver::vendor`; without its driver a card shows as Microsoft's).
+/// (`driver::vendor`; without its driver a card shows as Microsoft's) — each piece of hardware once.
 pub fn candidates(directml: bool, prepared: bool, adapters: &[DxgiAdapter]) -> Vec<DxgiAdapter> {
     if !directml || !prepared {
         return Vec::new();
     }
-    adapters.iter().filter(|a| !a.software && super::driver::vendor(a.vendor_id).is_some()).cloned().collect()
+    let mut out: Vec<DxgiAdapter> = Vec::new();
+    for a in adapters.iter().filter(|a| !a.software && super::driver::vendor(a.vendor_id).is_some()) {
+        if !out.iter().any(|o| same_hardware(o, a)) {
+            out.push(a.clone());
+        }
+    }
+    out
+}
+
+/// Whether two adapters are the same hardware with the same driver: DXGI may list one card several
+/// times (a VM with several virtual displays), and each extra session on it takes graphics memory
+/// while measuring. Ids, memory and driver, not the name (a maker's string) nor the LUID (one per
+/// listed adapter); identical cards that are really several measure the same, so one measurement
+/// serves them all (only the lowest index is tried).
+fn same_hardware(a: &DxgiAdapter, b: &DxgiAdapter) -> bool {
+    (a.vendor_id, a.device_id, a.subsys_id, a.memory, &a.driver) == (b.vendor_id, b.device_id, b.subsys_id, b.memory, &b.driver)
 }
 
 /// The DXGI adapters present now (Windows); empty elsewhere or when DXGI cannot be asked.
@@ -82,6 +101,8 @@ mod windows_dxgi {
                 index,
                 name: String::from_utf16_lossy(&desc.Description[..len]),
                 vendor_id: desc.VendorId as u16,
+                device_id: desc.DeviceId,
+                subsys_id: desc.SubSysId,
                 software: desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0,
                 memory: desc.DedicatedVideoMemory as u64,
                 driver,

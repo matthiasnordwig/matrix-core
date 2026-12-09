@@ -3,6 +3,7 @@
 //! on every platform (the real DirectML way only runs on Windows).
 
 use std::cell::RefCell;
+use std::rc::Rc;
 
 use super::passage_way::walk;
 use crate::compute::{graphics_limits, ladder, MIN_SPEEDUP};
@@ -14,7 +15,7 @@ struct Fake {
     fixed: f64,
     per: f64,
     vector: Vec<f32>,
-    fail_at: Option<usize>,
+    fail_at: Vec<usize>,
 }
 
 const SAME: [f32; 2] = [1.0, 0.0];
@@ -23,49 +24,85 @@ fn cpu_ms(n: usize) -> f64 {
     0.05 * n as f64 + 0.00004 * (n * n) as f64
 }
 
-/// The walk over `ladder(8192)` with `units` (adapter index = position; `None` = does not load);
-/// also the CPU lengths run and every graphics call (adapter, tokens, limit).
+/// A made-up session on adapter `a`; while it lives its adapter is in `live`.
+struct Session {
+    a: u32,
+    f: Fake,
+    live: Rc<RefCell<Vec<u32>>>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.live.borrow_mut().retain(|x| *x != self.a);
+    }
+}
+
+/// What a walk did besides its result: the CPU lengths run, every graphics call (adapter, tokens,
+/// limit), the sessions alive at each load, and those alive at the end (the winner's only).
+struct Seen {
+    cpu: Vec<usize>,
+    calls: Vec<(u32, usize, f64)>,
+    alive_at_load: Vec<Vec<u32>>,
+    alive_at_end: Vec<u32>,
+}
+
+/// The walk over `ladder(8192)` with `units` (adapter index = position; `None` = does not load).
 #[allow(clippy::type_complexity)]
-fn run(units: &[Option<Fake>], cpu_fails_at: Option<usize>) -> (Result<(Option<(u32, usize)>, String, bool)>, Vec<usize>, Vec<(u32, usize, f64)>) {
+fn walked(units: &[Option<Fake>], cpu_fails_at: &[usize]) -> (Result<(Option<(u32, usize)>, String, bool)>, Seen) {
     let cpu_runs = RefCell::new(Vec::new());
     let calls = RefCell::new(Vec::new());
+    let live = Rc::new(RefCell::new(Vec::new()));
+    let alive_at_load = RefCell::new(Vec::new());
     let adapters: Vec<(u32, String)> = (0..units.len() as u32).map(|i| (i, format!("unit {i}"))).collect();
     let walked = walk(
         &ladder(8192),
         &adapters,
         &mut |n| {
             cpu_runs.borrow_mut().push(n);
-            if cpu_fails_at == Some(n) {
+            if cpu_fails_at.contains(&n) {
                 return Err(CoreError::Embedding("out of memory".into()));
             }
             Ok((cpu_ms(n), SAME.to_vec()))
         },
-        &mut |a| units[a as usize].clone().map(|f| (a, f)).ok_or_else(|| CoreError::Embedding("no device".into())),
-        &mut |(a, f): &(u32, Fake), n, limit| {
-            calls.borrow_mut().push((*a, n, limit));
-            if f.fail_at == Some(n) {
-                return Err(CoreError::Embedding("device lost".into()));
+        &mut |a| {
+            alive_at_load.borrow_mut().push(live.borrow().clone());
+            let f = units[a as usize].clone().ok_or_else(|| CoreError::Embedding("no device".into()))?;
+            live.borrow_mut().push(a);
+            Ok(Session { a, f, live: live.clone() })
+        },
+        &mut |g: &Session, n, limit| {
+            calls.borrow_mut().push((g.a, n, limit));
+            if g.f.fail_at.contains(&n) {
+                return Err(CoreError::Embedding("8007000E not enough memory".into()));
             }
-            let ms = f.fixed + f.per * n as f64;
-            Ok((ms <= limit).then(|| (ms, f.vector.clone())))
+            let ms = g.f.fixed + g.f.per * n as f64;
+            Ok((ms <= limit).then(|| (ms, g.f.vector.clone())))
         },
     );
+    let alive_at_end = live.borrow().clone();
     let out = walked.map(|w| {
         if let Some((a, _, g)) = &w.chosen {
-            assert_eq!(g.0, *a, "the chosen adapter's own session is kept");
+            assert_eq!(g.a, *a, "the chosen adapter's own session is kept");
         }
         (w.chosen.map(|(a, from, _)| (a, from)), w.reason, w.clean)
     });
-    (out, cpu_runs.into_inner(), calls.into_inner())
+    let seen = Seen { cpu: cpu_runs.into_inner(), calls: calls.into_inner(), alive_at_load: alive_at_load.into_inner(), alive_at_end };
+    (out, seen)
+}
+
+#[allow(clippy::type_complexity)]
+fn run(units: &[Option<Fake>], cpu_fails_at: &[usize]) -> (Result<(Option<(u32, usize)>, String, bool)>, Vec<usize>, Vec<(u32, usize, f64)>) {
+    let (out, seen) = walked(units, cpu_fails_at);
+    (out, seen.cpu, seen.calls)
 }
 
 fn card(fixed: f64, per: f64) -> Option<Fake> {
-    Some(Fake { fixed, per, vector: SAME.to_vec(), fail_at: None })
+    Some(Fake { fixed, per, vector: SAME.to_vec(), fail_at: vec![] })
 }
 
 #[test]
 fn no_adapter_measures_nothing() {
-    let (got, cpu, calls) = run(&[], None);
+    let (got, cpu, calls) = run(&[], &[]);
     let (choice, _, clean) = got.unwrap();
     assert!(clean, "a result, not a failure");
     assert_eq!(choice, None);
@@ -75,7 +112,7 @@ fn no_adapter_measures_nothing() {
 
 #[test]
 fn a_card_faster_from_a_length_on_is_measured_down_to_where_it_loses() {
-    let (got, cpu, calls) = run(&[card(200.0, 0.01)], None);
+    let (got, cpu, calls) = run(&[card(200.0, 0.01)], &[]);
     let (choice, reason, clean) = got.unwrap();
     assert_eq!(choice, Some((0, 4096)), "{reason}");
     assert!(clean);
@@ -91,7 +128,7 @@ fn a_card_faster_from_a_length_on_is_measured_down_to_where_it_loses() {
 
 #[test]
 fn a_slower_card_costs_one_length_only() {
-    let (got, cpu, calls) = run(&[card(3_000.0, 0.1)], None);
+    let (got, cpu, calls) = run(&[card(3_000.0, 0.1)], &[]);
     let (choice, _, clean) = got.unwrap();
     assert!(clean, "a result, not a failure");
     assert_eq!(choice, None, "too slow is a result");
@@ -101,62 +138,81 @@ fn a_slower_card_costs_one_length_only() {
 
 #[test]
 fn a_card_with_other_vectors_is_never_chosen() {
-    let wrong = Some(Fake { fixed: 1.0, per: 0.001, vector: vec![0.0, 1.0], fail_at: None });
-    let (got, _, calls) = run(&[wrong], None);
+    let wrong = Some(Fake { fixed: 1.0, per: 0.001, vector: vec![0.0, 1.0], fail_at: vec![] });
+    let (got, _, calls) = run(&[wrong], &[]);
     let (choice, reason, clean) = got.unwrap();
     assert_eq!(choice, None, "{reason}");
     assert!(clean, "other vectors are a result, not a failure");
     assert_eq!(calls.len(), 2, "stopped at the first length");
 }
 
-/// A card that does not load or fails to run counts as not winning, and the measurement is not
-/// clean (the caller keeps it only for the running program); with no card loaded the CPU does not
-/// run at all.
+/// Graphics unit first: a card that does not load is not measured (with no card loaded the CPU
+/// does not run at all); a failed run is no result — the card is measured on and takes those
+/// lengths, as long as it gave the CPU's vectors at a timed length. Such a measurement is not
+/// clean (the caller holds it for the running program only).
 #[test]
-fn load_and_run_failures_count_as_not_winning() {
-    let (got, cpu, calls) = run(&[None], None);
+fn a_failed_run_is_no_reason_for_the_cpu() {
+    let (got, cpu, calls) = run(&[None], &[]);
     let (choice, reason, clean) = got.unwrap();
     assert_eq!((choice, clean), (None, false));
     assert!(reason.contains("load failed"), "{reason}");
     assert!(cpu.is_empty() && calls.is_empty(), "no card loaded: nothing measured");
 
-    let (got, cpu, _) = run(&[None, card(200.0, 0.01)], None);
+    let (got, cpu, _) = run(&[None, card(200.0, 0.01)], &[]);
     let (choice, _, clean) = got.unwrap();
     assert_eq!((choice, clean), (Some((1, 4096)), false), "the card that loads is measured; one failed");
     assert_eq!(cpu, [63, 8192, 4096, 2048]);
 
-    let failing = Some(Fake { fixed: 1.0, per: 0.001, vector: SAME.to_vec(), fail_at: Some(1024) });
-    let (got, _, _) = run(&[failing], None);
+    let fails = |at: Vec<usize>| Some(Fake { fixed: 1.0, per: 0.001, vector: SAME.to_vec(), fail_at: at });
+    let (got, _, calls) = run(&[fails(vec![1024])], &[]);
     let (choice, reason, clean) = got.unwrap();
-    assert_eq!((choice, clean), (Some((0, 2048)), false), "the lengths it won above the failure: {reason}");
-    let out_of_memory = Some(Fake { fixed: 1.0, per: 0.001, vector: SAME.to_vec(), fail_at: Some(8192) });
-    let (choice, _, clean) = run(&[out_of_memory], None).0.unwrap();
-    assert_eq!((choice, clean), (None, false), "failing at the longest input: the CPU, not clean");
+    assert_eq!((choice, clean), (Some((0, 64)), false), "measured on past the failure: {reason}");
+    assert_eq!(calls.last().map(|c| c.1), Some(64));
+    let (choice, _, clean) = run(&[fails(vec![8192])], &[]).0.unwrap();
+    assert_eq!((choice, clean), (Some((0, 64)), false), "failing at the longest input: still the card");
+
+    let timed: Vec<usize> = ladder(8192);
+    let (choice, reason, clean) = run(&[fails(timed.clone())], &[]).0.unwrap();
+    assert_eq!((choice, clean), (None, false), "only the short first run computed: {reason}");
+    let mut everywhere = timed;
+    everywhere.push(63);
+    let (choice, reason, clean) = run(&[fails(everywhere)], &[]).0.unwrap();
+    assert_eq!((choice, clean), (None, false), "the card computed nothing: the CPU; {reason}");
+    let wrong_first = Some(Fake { fixed: 1.0, per: 0.001, vector: vec![0.0, 1.0], fail_at: ladder(8192) });
+    assert_eq!(run(&[wrong_first], &[]).0.unwrap().0, None, "other vectors in the first run: the CPU");
 }
 
 /// The card must agree to the bound paired devices must meet, not only to the image encoder's.
 #[test]
 fn passages_need_the_bound_of_paired_devices() {
-    let close = Some(Fake { fixed: 1.0, per: 0.001, vector: vec![1.0, 0.005], fail_at: None }); // cosine ~0.9999875
-    assert_eq!(run(&[close], None).0.unwrap().0, None);
+    let close = Some(Fake { fixed: 1.0, per: 0.001, vector: vec![1.0, 0.005], fail_at: vec![] }); // cosine ~0.9999875
+    assert_eq!(run(&[close], &[]).0.unwrap().0, None);
 }
 
 #[test]
 fn of_two_adapters_the_one_that_saves_more_is_kept_with_its_session() {
     // The integrated unit wins only at the longest length and stops walking there; the card goes on.
-    let (got, cpu, _) = run(&[card(1_000.0, 0.1), card(200.0, 0.01)], None);
+    let (got, cpu, _) = run(&[card(1_000.0, 0.1), card(200.0, 0.01)], &[]);
     let (choice, reason, clean) = got.unwrap();
     assert_eq!((choice, clean), (Some((1, 4096)), true), "{reason}");
     assert_eq!(cpu, [63, 8192, 4096, 2048]);
     // Only the integrated unit is fast enough: kept although it stopped walking first.
-    let (got, _, _) = run(&[card(1_000.0, 0.1), card(20_000.0, 1.0)], None);
+    let (got, _, _) = run(&[card(1_000.0, 0.1), card(20_000.0, 1.0)], &[]);
     assert_eq!(got.unwrap().0, Some((0, 8192)));
 }
 
+/// A CPU failure leaves that length uncompared, not the measurement; only a CPU that answers at
+/// no length ends it (an error: this load stays on the CPU, unkept).
 #[test]
-fn a_cpu_failure_while_measuring_is_an_error() {
-    let (got, _, _) = run(&[card(200.0, 0.01)], Some(4096));
-    assert!(got.is_err());
+fn a_cpu_failure_while_measuring_skips_that_length() {
+    let (got, cpu, calls) = run(&[card(200.0, 0.01)], &[4096]);
+    let (choice, reason, clean) = got.unwrap();
+    assert_eq!((choice, clean), (Some((0, 8192)), false), "{reason}");
+    assert_eq!(cpu, [63, 8192, 4096, 2048]);
+    assert!(!calls.iter().any(|c| c.1 == 4096), "the card does not run where nothing compares");
+    let (got, _, _) = run(&[card(1.0, 0.001)], &[8192, 4096]);
+    assert_eq!(got.unwrap().0, Some((0, 64)), "the first length the CPU answers at bounds the first run");
+    assert!(run(&[card(200.0, 0.01)], &ladder(8192)).0.is_err());
 }
 
 /// The real search model (folder in `MATRIX_SEARCH_MODEL`, EmbeddingGemma 2): passages on the
@@ -207,7 +263,7 @@ fn real_model_passages_match_the_cpu_on_the_measured_way() {
     let adapters = if measured_for_real {
         real
     } else {
-        vec![DxgiAdapter { index: 99, name: "none".into(), vendor_id: 0x1002, software: false, memory: 0, driver: String::new() }]
+        vec![DxgiAdapter { index: 99, name: "none".into(), vendor_id: 0x1002, device_id: 0, subsys_id: 0, software: false, memory: 0, driver: String::new() }]
     };
     let seen = Arc::new(Mutex::new(Vec::new()));
     let s = seen.clone();
@@ -231,4 +287,28 @@ fn real_model_passages_match_the_cpu_on_the_measured_way() {
         [WayEvent::Chosen { .. }, ..] => {}
         other => panic!("the first passage measures: {other:?}"),
     }
+}
+
+/// The L4 in a VM: one card listed as two adapters (`dxgi::candidates` measures it once; here
+/// both get through), faster with the CPU's vectors at 8 192 tokens, out of graphics memory at
+/// every shorter length: the card from 8 192 tokens, not the CPU. One adapter after the other,
+/// every session but the best one's dropped before the next loads, at the end only the winner's.
+#[test]
+fn out_of_graphics_memory_below_a_won_length_keeps_the_card_from_there() {
+    let below: Vec<usize> = ladder(8192).into_iter().skip(1).collect();
+    let l4 = || Some(Fake { fixed: 1.0, per: 0.03, vector: SAME.to_vec(), fail_at: below.clone() });
+    let (got, seen) = walked(&[l4(), l4()], &[]);
+    let (choice, reason, clean) = got.unwrap();
+    assert_eq!((choice, clean), (Some((0, 8192)), false), "{reason}");
+    assert!(reason.contains("not enough memory"), "{reason}");
+    assert_eq!(seen.alive_at_load, [vec![], vec![0]], "adapter 1 loads beside the best so far only");
+    assert_eq!(seen.alive_at_end, [0], "only the winner's session lives on");
+
+    let (got, seen) = walked(&[card(3_000.0, 0.1), None, card(200.0, 0.01)], &[]);
+    assert_eq!(got.unwrap().0, Some((2, 4096)));
+    assert_eq!(seen.alive_at_load, [Vec::<u32>::new(), vec![], vec![]], "a losing session is dropped before the next loads");
+    assert_eq!(seen.alive_at_end, [2]);
+    let (got, seen) = walked(&[card(3_000.0, 0.1)], &[]);
+    assert_eq!(got.unwrap().0, None);
+    assert!(seen.alive_at_end.is_empty(), "the CPU: no session left on the card");
 }
