@@ -11,7 +11,7 @@
 
 use rusqlite::{params, OptionalExtension};
 
-use super::models::{EvidenceCandidate, EvidenceCounts, EvidenceInfo, NewEvidence};
+use super::models::{EvidenceCandidate, EvidenceCounts, EvidenceInfo, NewEvidence, UnlinkedEvidence};
 use super::{CoreError, Database, Result};
 use crate::evidence::fields::{hex, Row};
 use crate::evidence::keys::EvidenceKeys;
@@ -361,6 +361,33 @@ impl Database {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// The rows of collection `context_id` noted on device `device_id` that no document links to and no newer version
+    /// replaced, with their path (rows that do not open are passed over). A file read again after its document went
+    /// (a folder update cut off after noting it) takes such a row of its path over as its older version
+    /// ([`Self::link_evidence`], services `enqueue`).
+    pub fn unlinked_evidence(&self, keys: &EvidenceKeys, context_id: i64, device_id: &str) -> Result<Vec<UnlinkedEvidence>> {
+        let ids: Vec<(i64, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT e.id, e.sha256 FROM evidence e
+                 WHERE e.context_id = ?1 AND e.device_id = ?2 AND e.superseded_by IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM evidence_documents l WHERE l.evidence_id = e.id) ORDER BY e.id",
+            )?;
+            let rows = stmt.query_map(params![context_id, device_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        Ok(ids
+            .into_iter()
+            .filter_map(|(id, sha256)| self.evidence_row(keys, id).ok().map(|row| UnlinkedEvidence { id, sha256, path: row.record.path }))
+            .collect())
+    }
+
+    /// Links row `id` to document `doc` as one of its versions; the next row of the document points to it
+    /// ([`Self::add_evidence`]: an open one goes, a sent one is superseded).
+    pub fn link_evidence(&self, id: i64, doc: i64) -> Result<()> {
+        self.conn.execute("INSERT OR IGNORE INTO evidence_documents (evidence_id, document_id) VALUES (?1, ?2)", params![id, doc])?;
+        Ok(())
     }
 
     /// Open rows of the collections `contexts` (taken off stamping) dropped, so nothing of them goes out with the next

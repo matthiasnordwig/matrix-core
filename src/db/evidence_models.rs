@@ -141,6 +141,15 @@ pub struct EvidenceCandidate {
     pub byte_size: i64,
 }
 
+/// A row no document links to (`Database::unlinked_evidence`): its document was deleted, e.g. with the leftovers of a
+/// folder update that was cut off; the path is opened from its record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnlinkedEvidence {
+    pub id: i64,
+    pub sha256: String,
+    pub path: String,
+}
+
 /// A case with its title opened (`evidence_cases`, `evidence_case_items.rs`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct CaseRow {
