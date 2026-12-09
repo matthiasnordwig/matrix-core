@@ -12,7 +12,8 @@
 //! template with thinking off) → `MtmdContext::tokenize` (text and image chunks) →
 //! a context sized to prompt + answer (`vlm_prompt::context_for`, at most the engine's window, KV cache
 //! type from the endpoint's `kv_quantization`) → `eval_chunks` (image encoder + decode) → greedy generation up to
-//! `max_tokens` (the endpoint's Output Reserve). The answer reports whether it
+//! `max_tokens` (the endpoint's Output Reserve), guarded against loops (`repetition.rs`: a verbatim
+//! loop longer than the repetition penalty's window ends the answer after one copy, marked `looped`). The answer reports whether it
 //! hit that limit (`generation::write_until_limit`, shared with the chat engine); the caller turns a cut-off answer into an error.
 //!
 //! A [`Projector`] holds its engine (the weights must outlive the projector, which points into
@@ -40,11 +41,13 @@ use crate::llama_backend::backend as get_backend;
 /// micro-batch, so the micro-batch is as large as the batch.
 const MAX_BATCH: u32 = 1024;
 
-/// Text of one answer and whether generation stopped at `max_tokens`.
+/// Text of one answer, whether generation stopped at `max_tokens`, and whether it stopped a loop
+/// (`repetition.rs`; the text then ends after one copy of the repeated block).
 #[derive(Debug, Clone)]
 pub struct VisionAnswer {
     pub text: String,
     pub hit_limit: bool,
+    pub looped: bool,
 }
 
 /// An image projector attached to a loaded chat engine (module docs).
@@ -144,9 +147,12 @@ impl Projector {
             .map_err(|e| format!("image evaluation: {e}"))?;
 
         // Greedy (deterministic, like temperature 0 on the remote path) with a
-        // mild repetition penalty: small vision models otherwise loop.
-        let mut sampler = LlamaSampler::chain_simple([LlamaSampler::penalties(model.vocab().n_tokens(), 64, 1.1, 0.0, 0.0), LlamaSampler::greedy()]);
+        // mild repetition penalty: small vision models otherwise loop (`repetition.rs`).
+        use super::repetition::{loop_start, PENALTY_LAST_N, PENALTY_REPEAT};
+        let mut sampler = LlamaSampler::chain_simple([LlamaSampler::penalties(model.vocab().n_tokens(), PENALTY_LAST_N, PENALTY_REPEAT, 0.0, 0.0), LlamaSampler::greedy()]);
         let mut out = Vec::<u8>::new();
+        // Answer tokens and where each one's text ends in `out`, for the loop guard.
+        let (mut tokens, mut ends, mut looped) = (Vec::new(), Vec::new(), false);
         let mut step = LlamaBatch::new(1, 1);
         let mut idx = -1;
         let hit_limit = super::generation::write_until_limit(max_tokens, || {
@@ -155,6 +161,19 @@ impl Projector {
                 return Ok(false);
             }
             out.extend_from_slice(&model.vocab().token_to_piece(tok, true, None));
+            tokens.push(tok);
+            ends.push(out.len());
+            if let Some(keep) = loop_start(&tokens) {
+                out.truncate(ends[keep - 1]);
+                // A character split over two tokens would end the text in a replacement mark.
+                if let Err(e) = std::str::from_utf8(&out) {
+                    if e.error_len().is_none() {
+                        out.truncate(e.valid_up_to());
+                    }
+                }
+                looped = true;
+                return Ok(false);
+            }
             step.clear();
             step.add(tok, n_past, &[0], true).map_err(|e| format!("batch: {e}"))?;
             n_past += 1;
@@ -162,6 +181,6 @@ impl Projector {
             idx = 0;
             Ok(true)
         })?;
-        Ok(VisionAnswer { text: String::from_utf8_lossy(&out).into_owned(), hit_limit })
+        Ok(VisionAnswer { text: String::from_utf8_lossy(&out).into_owned(), hit_limit, looped })
     }
 }

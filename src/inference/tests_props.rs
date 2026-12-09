@@ -51,3 +51,31 @@ proptest! {
         }
     }
 }
+
+/// Tokens all distinct from each other (no block repeats in them).
+fn distinct(start: u32, len: usize) -> Vec<u32> {
+    (start..start + len as u32).collect()
+}
+
+proptest! {
+    #![proptest_config(crate::props::config())]
+
+    /// `repetition::loop_start`: a block of distinct tokens written `LOOP_COPIES` times after any text
+    /// without repeats is found, and the kept answer is that text plus the block once; one copy fewer,
+    /// or a block shorter than `MIN_LOOP_TOKENS`, is no loop.
+    #[test]
+    fn loop_start_keeps_the_first_copy(prefix_len in 0usize..200, block_len in 1usize..120) {
+        use super::repetition::{loop_start, LOOP_COPIES, MIN_LOOP_TOKENS};
+        let prefix = distinct(0, prefix_len);
+        let block = distinct(10_000, block_len);
+        let with = |copies: usize| prefix.iter().chain(block.iter().cycle().take(copies * block_len)).copied().collect::<Vec<_>>();
+        let looped = with(LOOP_COPIES);
+        if block_len >= MIN_LOOP_TOKENS {
+            prop_assert_eq!(loop_start(&looped), Some(prefix_len + block_len));
+        } else {
+            prop_assert_eq!(loop_start(&looped), None);
+        }
+        prop_assert_eq!(loop_start(&with(LOOP_COPIES - 1)), None);
+        prop_assert_eq!(loop_start(&prefix), None);
+    }
+}

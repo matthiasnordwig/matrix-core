@@ -265,3 +265,33 @@ fn calls_start_together_only_while_all_fit_the_shared_context() {
     assert!(!admits(&[7_000, 7_000], 7_000, 16_384), "the third would not fit even sharing nothing");
     assert!(admits(&[5_000, 5_000, 5_000], 5_000, 262_144));
 }
+
+/// The loop seen on Nvidia and AMD (Vulkan): a paragraph repeated until the limit, cut mid-copy. The guard
+/// fires once the third copy is complete (wherever the copies start) and keeps one copy; equal table rows
+/// and blocks the repetition penalty sees are never cut.
+#[test]
+fn loop_start_finds_a_paragraph_repeated_mid_sentence() {
+    use super::repetition::{loop_start, MIN_LOOP_TOKENS};
+    let words = |s: &str| s.split(' ').map(str::to_string).collect::<Vec<_>>();
+    let intro = words("Die Grafik zeigt die Wertschöpfungskette des KfW-Konzerns mit zwei Stufen");
+    let para: Vec<String> = (0..MIN_LOOP_TOKENS + 30).map(|i| format!("w{i}")).collect();
+    let mut answer = intro.clone();
+    for _ in 0..3 {
+        answer.extend(para.iter().cloned());
+    }
+    assert_eq!(loop_start(&answer[..answer.len() - 1]), None, "two copies and a bit are not yet a loop");
+    assert_eq!(loop_start(&answer), Some(intro.len() + para.len()));
+    // The same copies started anywhere in the paragraph: one full turn of it is kept.
+    let mut shifted = intro.clone();
+    shifted.extend(para.iter().cloned());
+    shifted.extend(para.iter().cloned().cycle().skip(5).take(3 * para.len()));
+    let kept = loop_start(&shifted).expect("loop");
+    assert_eq!(kept, shifted.len() - 2 * para.len());
+    // Equal table rows, short or as long as the penalty's window allows, are no loop.
+    for row in ["| 2025 | Mio. EUR |", "| 0 , 0 0 | 0 , 0 0 | 0 , 0 0 | 0 , 0 0 | 0 , 0 0 | 0 , 0 0 |"] {
+        let rows: Vec<String> = (0..10).flat_map(|_| words(&format!("{row} \n"))).collect();
+        assert_eq!(loop_start(&rows), None, "{row}");
+    }
+    let block: Vec<String> = (0..3 * (MIN_LOOP_TOKENS - 1)).map(|i| format!("z{}", i % (MIN_LOOP_TOKENS - 1))).collect();
+    assert_eq!(loop_start(&block), None, "a block the penalty sees");
+}

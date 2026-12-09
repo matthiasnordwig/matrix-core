@@ -1,6 +1,7 @@
 //! Image projector of local vision models (schema_v65): `llm_endpoints.mmproj_path`
 //! — create/update round-trip, the narrow relocation setter, serde default for
-//! JSON that predates the column, and the migration on an existing v64 database.
+//! JSON that predates the column, the migration on an existing v64 database, and the answer budget
+//! of local image models raised from the old preset value (schema_v95).
 
 use super::llm_endpoint_tests::seed_endpoint;
 use super::models::*;
@@ -66,4 +67,26 @@ fn v65_applies_on_an_existing_v64_database() {
     assert_eq!((ep.base_url.as_str(), ep.mmproj_path), ("/m/model.gguf", None));
     db.set_llm_endpoint_mmproj_path(1, "/m/mmproj.gguf").unwrap();
     assert_eq!(db.llm_endpoint(1).unwrap().unwrap().mmproj_path.as_deref(), Some("/m/mmproj.gguf"));
+}
+
+#[test]
+fn v95_raises_the_old_preset_budget_of_local_image_models_once() {
+    let db = Database::open_in_memory().unwrap();
+    let endpoint = |name: &str, provider: &str, vision: bool, reserve: i64| {
+        let id = seed_endpoint(&db, name, provider);
+        let mut spec = spec_of(&db.llm_endpoint(id).unwrap().unwrap());
+        (spec.supports_vision, spec.output_reserve_tokens) = (vision, reserve);
+        spec.mmproj_path = vision.then(|| "/m/mmproj-x.gguf".to_string());
+        db.update_llm_endpoint(id, &spec).unwrap();
+        id
+    };
+    let preset = endpoint("Qwen3-VL", "gguf", true, 1024);
+    let own = endpoint("Qwen3-VL eigen", "gguf", true, 3000);
+    let chat = endpoint("Chat", "gguf", false, 1024);
+    let hosted = endpoint("Gehostet", "openai", false, 1024);
+    let reserve = |id| db.llm_endpoint(id).unwrap().unwrap().output_reserve_tokens;
+    for _ in 0..2 {
+        db.conn.execute_batch(super::MIGRATIONS[94]).unwrap();
+        assert_eq!([reserve(preset), reserve(own), reserve(chat), reserve(hosted)], [2048, 3000, 1024, 1024]);
+    }
 }
