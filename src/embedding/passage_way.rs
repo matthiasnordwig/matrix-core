@@ -396,9 +396,9 @@ impl PassageEmbedder {
                 state.cpu_classes = w.cpu_classes;
                 state.need = w.card_need.clone();
                 let cramped = w.cramped || gave_way.get();
-                WayEvent::Chosen { adapter, from_tokens, reason: w.reason, clean: w.clean, card_need: w.card_need, cramped }
+                WayEvent::Chosen { adapter, from_tokens, reason: w.reason, clean: w.clean, card_need: w.card_need, cramped, outgrew: w.outgrew }
             }
-            Err(e) => WayEvent::Chosen { adapter: None, from_tokens: 0, reason: format!("measuring failed on the CPU: {e}"), clean: false, card_need: None, cramped: gave_way.get() },
+            Err(e) => WayEvent::Chosen { adapter: None, from_tokens: 0, reason: format!("measuring failed on the CPU: {e}"), clean: false, card_need: None, cramped: gave_way.get(), outgrew: false },
         };
         self.emit(event);
     }

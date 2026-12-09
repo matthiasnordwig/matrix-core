@@ -24,6 +24,9 @@ pub(crate) struct Walked {
     /// Cut short by the card's room (an adapter not loaded, lengths not run): it says what fitted
     /// now, not what the adapter can (services hold it for this program run only).
     pub cramped: bool,
+    /// A run grew past its bound: longer lengths stay unmeasured, and measuring again when there
+    /// is room would end the same way (held for the program run, not measured again in it).
+    pub outgrew: bool,
 }
 
 /// One run's time (ms) and vector.
@@ -83,6 +86,7 @@ pub(crate) fn walk<G>(
     let mut tries = Vec::new();
     let mut needs: Vec<(u32, CardNeed)> = Vec::new();
     let mut cramped = false;
+    let mut outgrew = false;
     for (a, name) in adapters {
         // An adapter that already beats the CPU wins from the longest length down (the walk stops at
         // its first loss), and one adapter takes every passage from its start length up: another
@@ -173,7 +177,7 @@ pub(crate) fn walk<G>(
                 if held - last.1 > bound {
                     notes.push(format!("adapter {a}: {n} tokens grew {} MB, more than the {} MB expected; longer lengths not measured", (held - last.1) >> 20, bound >> 20));
                     too_long = Some(n + 1);
-                    cramped = true;
+                    outgrew = true;
                 }
                 last = (n, held);
                 match &r {
@@ -241,7 +245,7 @@ pub(crate) fn walk<G>(
         reason.push_str("; ");
         reason.push_str(&n);
     }
-    Ok(Walked { chosen, reason, clean, cpu_classes, card_need, cramped })
+    Ok(Walked { chosen, reason, clean, cpu_classes, card_need, cramped, outgrew })
 }
 
 fn same_length_cosine(a: &[f32], b: &[f32]) -> f32 {

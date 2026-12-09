@@ -91,6 +91,7 @@ struct Seen {
     cpu_classes: Vec<usize>,
     card_need: Option<CardNeed>,
     cramped: bool,
+    outgrew: bool,
     mem: Memory,
 }
 
@@ -157,9 +158,10 @@ fn walked_on(units: &[Option<Fake>], cpu_fails_at: &[usize], mem: Memory) -> (Ou
     let cpu_classes = walked.as_ref().map(|w| w.cpu_classes.clone()).unwrap_or_default();
     let card_need = walked.as_ref().ok().and_then(|w| w.card_need.clone());
     let cramped = walked.as_ref().is_ok_and(|w| w.cramped);
+    let outgrew = walked.as_ref().is_ok_and(|w| w.outgrew);
     let out = walked.map(|w| (w.chosen, w.reason, w.clean));
     let mem = mem.borrow().clone();
-    let seen = Seen { cpu: cpu_runs.into_inner(), calls: calls.into_inner(), alive_at_load: alive_at_load.into_inner(), alive_at_end, cpu_classes, card_need, cramped, mem };
+    let seen = Seen { cpu: cpu_runs.into_inner(), calls: calls.into_inner(), alive_at_load: alive_at_load.into_inner(), alive_at_end, cpu_classes, card_need, cramped, outgrew, mem };
     (out, seen)
 }
 
@@ -485,7 +487,7 @@ fn a_run_grown_past_its_bound_stops_the_longer_lengths() {
     assert!(reason.contains("1024 tokens grew 3072 MB, more than the 1024 MB expected"), "{reason}");
     assert!(seen.calls.iter().all(|c| c.1 <= 1024), "{reason}");
     assert_eq!(seen.card_need.unwrap().at.last().map(|x| x.0), Some(1024));
-    assert!(seen.cramped && !seen.mem.pushed, "{reason}");
+    assert!(seen.outgrew && !seen.cramped && !seen.mem.pushed, "outgrown, not short of room: {reason}");
 }
 
 /// An integrated unit computes from main memory: no card room, every length measured.

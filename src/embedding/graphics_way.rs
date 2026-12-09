@@ -30,8 +30,10 @@ pub enum WayEvent {
     /// and why; `clean`: no try failed to load or run (only then is it worth keeping; a try stopped
     /// at its time limit was simply too slow); `card_need`: the chosen adapter's measured memory
     /// (the passages, `compute::card_room`; the image encoder: `None`); `cramped`: cut short by the
-    /// card's room, so it says what fitted now, not what the adapter can (held for this program run).
-    Chosen { adapter: Option<u32>, from_tokens: usize, reason: String, clean: bool, card_need: Option<CardNeed>, cramped: bool },
+    /// card's room, so it says what fitted now, not what the adapter can (held for this program run,
+    /// measured again once there is room); `outgrew`: a run grew past its bound, so longer lengths
+    /// stay unmeasured (held for this program run, not measured again in it, not kept).
+    Chosen { adapter: Option<u32>, from_tokens: usize, reason: String, clean: bool, card_need: Option<CardNeed>, cramped: bool, outgrew: bool },
     /// A graphics load or run failed; the input went to the CPU.
     GraphicsFailed { adapter: Option<u32>, error: String, failures: u32, cpu_from_now: bool },
     /// A graphics run worked after failures; the count starts again.
