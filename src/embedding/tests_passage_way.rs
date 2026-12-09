@@ -491,16 +491,54 @@ fn the_pc_beside_a_chat_model_measures_the_long_lengths() {
     assert!(!seen.mem.pushed && !seen.cramped, "{reason}");
 }
 
-/// The load's pool takes the short runs (no growth seen), the real need jumps at 1 024 tokens past the bound (the
-/// load's size) but still fits the room on the card: nothing was pushed off, the measurement holds and goes on
-/// (Nvidia L4: 7,712 MB grown against 7,650 MB expected was measured anew at every start).
+/// The load's pool takes the short runs (no growth seen), then every run from 1 024 tokens adds 3 GB: 1 024 grew past
+/// its bound (the load's size) but fitted the room, so nothing was pushed off and the walk goes on (not `outgrew`). The
+/// card does run short later, and rightly so: after 4 096 tokens 9 GB are held and 11 GB free, and 8 192 would need at
+/// least another 3 GB in this series and up to 24 GB by the curve through the measured growth — that length is left
+/// out (`cramped`, held for this program run: it says what fitted now).
 #[test]
 fn a_run_past_its_bound_that_fitted_the_room_holds() {
     let mem = Memory { work: |n| if n < 1024 { 0 } else { 3 * GB }, ..Memory::card(2 * GB) };
     let (got, seen) = walked_on(&[card(20.0, 0.01)], &[], mem);
     let (_, reason, _) = got.unwrap();
     assert!(!reason.contains("more than the"), "{reason}");
-    assert!(seen.calls.iter().any(|c| c.1 > 1024), "longer lengths measured: {reason}");
+    assert!(seen.calls.iter().any(|c| c.1 == 4096), "longer lengths measured: {reason}");
+    assert!(reason.contains("8192 tokens may need"), "{reason}");
+    assert!(!seen.outgrew && !seen.mem.pushed && seen.cramped, "{reason}");
+}
+
+/// Growth of a length run so far, as the walk records it: what every run since the load added (the fake keeps it all).
+fn grown_up_to(work: fn(usize) -> u64, lengths: &[usize]) -> Vec<(usize, u64)> {
+    let mut sum = 0;
+    lengths.iter().map(|&n| { sum += work(n); (n, sum) }).collect()
+}
+
+/// L4 (24 GB, 2026-12-09): 8 192 tokens grew 7,712 MB against 7,650 MB expected (+0.8 %) with far more free; that
+/// measurement was held for one program run only and every start measured again. Here the growth at 8 192 is the bound
+/// plus 0.8 %: nothing was pushed off, nothing cut short — a clean measurement services keep across program runs
+/// (`compute_choice/measured.rs`: kept unless `outgrew` or `cramped`).
+#[test]
+fn a_run_just_past_its_bound_with_room_to_spare_is_kept() {
+    fn quadratic(n: usize) -> u64 {
+        (n * n) as u64 * 85
+    }
+    fn l4(n: usize) -> u64 {
+        if n < 8192 {
+            return quadratic(n);
+        }
+        let mut lengths = vec![63];
+        lengths.extend(ladder(4096).into_iter().rev());
+        let bound = crate::compute::card_room::probe_growth(&grown_up_to(quadratic, &lengths), 8192, GB);
+        bound + bound / 125
+    }
+    let mem = Memory { work: l4, ..Memory::card(2 * GB) };
+    let (got, seen) = walked_on(&[card(20.0, 0.01)], &[], mem);
+    let (_, reason, _) = got.unwrap();
+    let at = seen.card_need.as_ref().unwrap().at.clone();
+    let held = |n| at.iter().find(|x| x.0 == n).map(|x| x.1).unwrap_or_else(|| panic!("{n} not measured: {reason}"));
+    let grown: Vec<(usize, u64)> = at.iter().filter(|x| x.0 < 8192).map(|&(n, h)| (n, h - GB)).collect();
+    let bound = crate::compute::card_room::probe_growth(&grown, 8192, GB);
+    assert!(held(8192) - held(4096) > bound, "the series is past its bound at 8192: {reason}");
     assert!(!seen.outgrew && !seen.cramped && !seen.mem.pushed, "{reason}");
 }
 
