@@ -350,6 +350,20 @@ fn describe(r: &LengthTry) -> String {
     }
 }
 
+/// The measured length (of `lengths`, the [`ladder`], longest first) whose class a passage of
+/// `tokens` tokens falls in: the shortest one it does not exceed (longer than all: the longest).
+pub fn passage_class(lengths: &[usize], tokens: usize) -> usize {
+    lengths.iter().rev().copied().find(|&l| tokens <= l).or_else(|| lengths.first().copied()).unwrap_or(tokens)
+}
+
+/// Whether a passage of `tokens` tokens goes to the graphics unit that takes passages from `from`
+/// tokens on: not in a class (`passage_class`) where a run on it failed (`cpu_classes`, from
+/// measuring or from running) — every passage there would fail first and then go to the CPU, and
+/// `FAILURES_TO_KEEP_CPU` of them in a row would take the card away for the whole load.
+pub fn passage_on_card(lengths: &[usize], tokens: usize, from: usize, cpu_classes: &[usize]) -> bool {
+    tokens >= from && !cpu_classes.contains(&passage_class(lengths, tokens))
+}
+
 /// Graphics failures in a row after which a model stays on the CPU (chat model, image encoder,
 /// search model).
 pub const FAILURES_TO_KEEP_CPU: u32 = 3;

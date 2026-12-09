@@ -38,12 +38,14 @@ impl Drop for Session {
 }
 
 /// What a walk did besides its result: the CPU lengths run, every graphics call (adapter, tokens,
-/// limit), the sessions alive at each load, and those alive at the end (the winner's only).
+/// limit), the sessions alive at each load, those alive at the end (the winner's only), and the
+/// length classes left to the CPU.
 struct Seen {
     cpu: Vec<usize>,
     calls: Vec<(u32, usize, f64)>,
     alive_at_load: Vec<Vec<u32>>,
     alive_at_end: Vec<u32>,
+    cpu_classes: Vec<usize>,
 }
 
 /// The walk over `ladder(8192)` with `units` (adapter index = position; `None` = does not load).
@@ -80,13 +82,14 @@ fn walked(units: &[Option<Fake>], cpu_fails_at: &[usize]) -> (Result<(Option<(u3
         },
     );
     let alive_at_end = live.borrow().clone();
+    let cpu_classes = walked.as_ref().map(|w| w.cpu_classes.clone()).unwrap_or_default();
     let out = walked.map(|w| {
         if let Some((a, _, g)) = &w.chosen {
             assert_eq!(g.a, *a, "the chosen adapter's own session is kept");
         }
         (w.chosen.map(|(a, from, _)| (a, from)), w.reason, w.clean)
     });
-    let seen = Seen { cpu: cpu_runs.into_inner(), calls: calls.into_inner(), alive_at_load: alive_at_load.into_inner(), alive_at_end };
+    let seen = Seen { cpu: cpu_runs.into_inner(), calls: calls.into_inner(), alive_at_load: alive_at_load.into_inner(), alive_at_end, cpu_classes };
     (out, seen)
 }
 
@@ -292,7 +295,7 @@ fn real_model_passages_match_the_cpu_on_the_measured_way() {
 /// The L4 in a VM: one card listed as two adapters (`dxgi::candidates` measures it once; here
 /// both get through), faster with the CPU's vectors at 8 192 tokens, out of graphics memory at
 /// every shorter length: the card from 8 192 tokens, not the CPU. One adapter after the other,
-/// every session but the best one's dropped before the next loads, at the end only the winner's.
+/// each session dropped before the next loads, at the end only the winner's, loaded anew.
 #[test]
 fn out_of_graphics_memory_below_a_won_length_keeps_the_card_from_there() {
     let below: Vec<usize> = ladder(8192).into_iter().skip(1).collect();
@@ -301,14 +304,43 @@ fn out_of_graphics_memory_below_a_won_length_keeps_the_card_from_there() {
     let (choice, reason, clean) = got.unwrap();
     assert_eq!((choice, clean), (Some((0, 8192)), false), "{reason}");
     assert!(reason.contains("not enough memory"), "{reason}");
-    assert_eq!(seen.alive_at_load, [vec![], vec![0]], "adapter 1 loads beside the best so far only");
-    assert_eq!(seen.alive_at_end, [0], "only the winner's session lives on");
+    assert_eq!(seen.alive_at_load, [Vec::<u32>::new(), vec![], vec![]], "each session is gone before the next loads, the winner's anew");
+    assert_eq!(seen.alive_at_end, [0], "only the winner's fresh session lives on");
+    assert!(seen.cpu_classes.is_empty(), "the failed lengths are below the start length");
 
     let (got, seen) = walked(&[card(3_000.0, 0.1), None, card(200.0, 0.01)], &[]);
     assert_eq!(got.unwrap().0, Some((2, 4096)));
-    assert_eq!(seen.alive_at_load, [Vec::<u32>::new(), vec![], vec![]], "a losing session is dropped before the next loads");
+    assert_eq!(seen.alive_at_load, [Vec::<u32>::new(), vec![], vec![], vec![]], "a losing session is dropped before the next loads");
     assert_eq!(seen.alive_at_end, [2]);
     let (got, seen) = walked(&[card(3_000.0, 0.1)], &[]);
     assert_eq!(got.unwrap().0, None);
     assert!(seen.alive_at_end.is_empty(), "the CPU: no session left on the card");
+}
+
+/// A failed length above the start length: its class goes to the CPU right away; the winner's
+/// fresh session not loading after measuring leaves this load on the CPU, not clean.
+#[test]
+fn failed_classes_stay_on_the_cpu_and_a_winner_that_does_not_load_again_leaves_the_cpu() {
+    let hole = Some(Fake { fixed: 1.0, per: 0.001, vector: SAME.to_vec(), fail_at: vec![4096] });
+    let (got, seen) = walked(&[hole], &[]);
+    assert_eq!(got.unwrap().0, Some((0, 64)));
+    assert_eq!(seen.cpu_classes, [4096]);
+
+    let loads = RefCell::new(0);
+    let walked = walk(
+        &ladder(8192),
+        &[(0, "unit 0".into())],
+        &mut |n| Ok((cpu_ms(n), SAME.to_vec())),
+        &mut |_| {
+            *loads.borrow_mut() += 1;
+            if *loads.borrow() > 1 { Err(CoreError::Embedding("8007000E not enough memory".into())) } else { Ok(()) }
+        },
+        &mut |_: &(), n, limit| {
+            let ms = 1.0 + 0.001 * n as f64;
+            Ok((ms <= limit).then(|| (ms, SAME.to_vec())))
+        },
+    )
+    .unwrap();
+    assert!(walked.chosen.is_none() && !walked.clean, "{}", walked.reason);
+    assert!(walked.reason.contains("load after measuring failed"), "{}", walked.reason);
 }

@@ -274,6 +274,29 @@ fn image_encoder_tries_only_real_adapters() {
     assert_eq!(idx(candidates(true, true, &[l4(0), other_driver, less_memory])), [0, 1, 2], "same name, other hardware or driver");
 }
 
+/// A passage falls in the class of the shortest measured length it does not exceed; a class
+/// where the card failed stays on the CPU, the rest from the start length on goes to the card.
+#[test]
+fn passages_in_a_failed_class_stay_on_the_cpu() {
+    for cap in [8192, 6000, 512] {
+        let lengths = ladder(cap);
+        assert_eq!(passage_class(&lengths, 1), *lengths.last().unwrap(), "{cap}: shorter than all");
+        assert_eq!(passage_class(&lengths, cap + 1), cap, "{cap}: longer than all");
+        for w in lengths.windows(2) {
+            assert_eq!(passage_class(&lengths, w[1] + 1), w[0], "{cap}: just above a length");
+            assert_eq!(passage_class(&lengths, w[1]), w[1], "{cap}: on a length");
+        }
+    }
+    let lengths = ladder(8192);
+    // Won at 8192 and 2048, failed at 4096 while measuring: the card around the hole.
+    let failed = [4096];
+    let on = |t| passage_on_card(&lengths, t, 2048, &failed);
+    assert!(!on(2047), "below the start length");
+    assert!(on(2048) && on(4097) && on(8192));
+    assert!(!on(2049) && !on(4096), "the failed class: the CPU right away");
+    assert!(passage_on_card(&lengths, 3000, 2048, &[]), "nothing failed");
+}
+
 /// The lengths the search model's passages are measured at: from the device's longest input
 /// halved down, never below the shortest, at least one.
 #[test]
