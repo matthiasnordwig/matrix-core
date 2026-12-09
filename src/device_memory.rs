@@ -25,6 +25,13 @@
 //! (pure) turns it into what other programs hold and the backend misses — never this process's own
 //! memory, also not while the driver still books a model just freed. Elsewhere `None` (Metal and
 //! Linux Vulkan budgets see the others; Apple shares main memory).
+//!
+//! [`commit_now`] (Windows): the system's commit limit (RAM + page file, `ullTotalPageFile`), what is
+//! still free of it (`ullAvailPageFile`) and this process's own commit (`PrivateUsage`). Windows
+//! refuses memory beyond that limit, whatever RAM is free, and with some drivers memory on a
+//! dedicated card counts against it too (Nvidia Vulkan, measured: card +19.1 GB, commit +22.5 GB,
+//! RAM +3.1 GB). Services `model_residency/commit.rs` keeps the models within it. Elsewhere `None`
+//! (macOS, iOS, Linux overcommit or end apps instead of refusing).
 
 
 /// Parse the `MemTotal:` line of `/proc/meminfo` (value in kB) into bytes.
@@ -147,6 +154,45 @@ pub fn available_bytes() -> Option<u64> {
 
 #[cfg(not(any(windows, target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android")))]
 pub fn available_bytes() -> Option<u64> {
+    None
+}
+
+/// The system's commit (Windows, [`commit_now`]), in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Commit {
+    /// The commit limit: RAM plus page file (or a job's limit, whichever is smaller).
+    pub limit: u64,
+    /// What of it is still free now.
+    pub available: u64,
+    /// This process's own commit (`PrivateUsage`), part of what is taken.
+    pub own: u64,
+}
+
+/// The commit limit, what is free of it and this process's share now (see the module comment).
+#[cfg(windows)]
+pub fn commit_now() -> Option<Commit> {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: as in `device_memory_bytes`.
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: `status` is a valid, initialised MEMORYSTATUSEX that outlives the call.
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 || status.ullTotalPageFile == 0 {
+        return None;
+    }
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
+    // SAFETY: the pseudo handle of this process needs no closing; `counters` is as large as `cb` says,
+    // and the EX form starts with the plain one, as the call documents.
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters as *mut _ as *mut PROCESS_MEMORY_COUNTERS, counters.cb) };
+    if ok == 0 {
+        return None;
+    }
+    Some(Commit { limit: status.ullTotalPageFile, available: status.ullAvailPageFile, own: counters.PrivateUsage as u64 })
+}
+
+#[cfg(not(windows))]
+pub fn commit_now() -> Option<Commit> {
     None
 }
 
@@ -350,6 +396,17 @@ mod tests {
         // Unknown own share (no process counter): 0, the old reading.
         assert_eq!(pick_gpu_use(&adapters, &[], 4711), Some(GpuUse { all: 22 * GIB, own: 0 }));
         assert_eq!(pick_gpu_use(&[], &processes, 4711), None);
+    }
+
+    #[test]
+    fn commit_limit_is_known_on_windows_only() {
+        match commit_now() {
+            Some(c) => {
+                assert!(cfg!(windows));
+                assert!(c.available <= c.limit && c.own > 0 && c.own <= c.limit, "{c:?}");
+            }
+            None => assert!(!cfg!(windows), "Windows must report its commit limit"),
+        }
     }
 
     /// Every system the app ships on must answer both queries (no silent "unknown").
