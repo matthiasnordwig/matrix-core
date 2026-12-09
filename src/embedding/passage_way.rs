@@ -114,17 +114,7 @@ struct State {
 /// milliseconds up.
 const RECHECK: Duration = Duration::from_secs(1);
 
-/// This app's models on the cards (services `model_residency`).
-pub struct CardModels {
-    /// Bytes of those about to load onto a card: not free for the passages, the card does not show them yet.
-    pub planned: Box<dyn Fn() -> u64 + Send + Sync>,
-    /// Bytes of the idle ones (no answer or other work under way) that their loads put on the card with this LUID
-    /// (`DxgiAdapter::luid`).
-    pub idle_on: Box<dyn Fn(u64) -> u64 + Send + Sync>,
-    /// Frees idle ones so `missing` more bytes are free on the card with this LUID, only where what their loads put
-    /// there covers it; whether any left.
-    pub free_idle: Box<dyn Fn(u64, u64) -> bool + Send + Sync>,
-}
+pub use crate::compute::card_room::CardModels;
 
 /// The search model for passages: the shared CPU session plus, where measured faster, a session
 /// on one DirectML adapter (in [`CARD`] under `id`) for passages from a length on.

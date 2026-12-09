@@ -29,6 +29,19 @@
 
 use serde::{Deserialize, Serialize};
 
+/// This app's models on the cards (services `model_residency`), as the passages' way asks them (`embedding::passage_way`).
+/// Here, not there: plain callbacks the services build without the `onnx` feature too.
+pub struct CardModels {
+    /// Bytes of those about to load onto a card: not free for the passages, the card does not show them yet.
+    pub planned: Box<dyn Fn() -> u64 + Send + Sync>,
+    /// Bytes of the idle ones (no answer or other work under way) that their loads put on the card with this LUID
+    /// (`DxgiAdapter::luid`).
+    pub idle_on: Box<dyn Fn(u64) -> u64 + Send + Sync>,
+    /// Frees idle ones so `missing` more bytes are free on the card with this LUID, only where what their loads put
+    /// there covers it; whether any left.
+    pub free_idle: Box<dyn Fn(u64, u64) -> bool + Send + Sync>,
+}
+
 /// Graphics memory kept free for the desktop and other programs when a model is placed on the
 /// graphics unit (`llama_backend::fit_to_gpu_memory`, `context_on_gpu`, the passages' [`room`]);
 /// llama.cpp's own tools keep 1 GiB. Measured against the real use (`handbuch/chat-messungen.md`
