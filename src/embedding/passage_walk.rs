@@ -38,16 +38,16 @@ type GraphicsRun<'a, G> = &'a mut dyn FnMut(&G, usize, f64) -> Result<Option<Ran
 /// Adapter `a`'s memory now (`None`: no counters, no limits).
 type Card<'a> = &'a mut dyn FnMut(u32) -> Option<CardNow>;
 
-/// This app's idle models give way on adapter `a` for `missing` more bytes (`own`: this process's use on it), where
-/// their bytes cover that (services `model_residency::free_idle_on_cards`); whether any left.
-pub(crate) type FreeIdle<'a> = &'a mut dyn FnMut(u32, u64, u64) -> bool;
+/// This app's idle models give way on adapter `a` for `missing` more bytes, where what their loads put on that card
+/// covers it (services `model_residency::free_idle_on_cards`); whether any left.
+pub(crate) type FreeIdle<'a> = &'a mut dyn FnMut(u32, u64) -> bool;
 
 /// Adapter `a`'s room for `bound` more bytes: what is free now, or — short — after this app's idle models gave way
 /// (`free`), read anew. `None`: no limits.
 fn room_for(card: Card<'_>, free: FreeIdle<'_>, a: u32, bound: u64) -> Option<u64> {
     let now = card(a)?;
     let room = now.room?;
-    if room >= bound || !free(a, bound - room, now.own) {
+    if room >= bound || !free(a, bound - room) {
         return Some(room);
     }
     card(a).and_then(|c| c.room)
@@ -83,6 +83,7 @@ impl CpuRuns<'_> {
 /// vector, `None` = stopped at the limit; `card(a)`: adapter `a`'s memory now (`None`: no counters,
 /// no limits); `free`: [`FreeIdle`], asked before a load or a length would be cut short by the room; `load_need`:
 /// what a session takes on loading (the model's files), no load without that room. Module doc.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn walk<G>(
     lengths: &[usize],
     adapters: &[(u32, String)],

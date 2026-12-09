@@ -156,7 +156,7 @@ fn walked_on(units: &[Option<Fake>], cpu_fails_at: &[usize], mem: Memory) -> (Ou
             }
             m.counters.then(|| CardNow { own: m.own, room: (!m.shared).then(|| room(m.total, m.own + m.other, GPU_MARGIN, 0)) })
         },
-        &mut |_, missing, _| {
+        &mut |_, missing| {
             let mut m = mem.borrow_mut();
             let covers = m.idle > 0 && m.idle >= missing;
             if covers {
@@ -361,7 +361,7 @@ fn real_model_passages_match_the_cpu_on_the_measured_way() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let s = seen.clone();
     let events: Events = Arc::new(move |e| s.lock().unwrap().push(e));
-    let passages = PassageEmbedder::new(cpu.clone(), &model, adapters, Start::Measure, None, CardModels { planned: Box::new(|| 0), free_idle: Box::new(|_, _| false) }, Some(events));
+    let passages = PassageEmbedder::new(cpu.clone(), &model, adapters, Start::Measure, None, CardModels { planned: Box::new(|| 0), idle_on: Box::new(|_| 0), free_idle: Box::new(|_, _| false) }, Some(events));
     let line = "fn main() { let total: u64 = (1..=10).map(|x| x * x).sum(); println!(\"{total}\"); }\n";
     for text in ["Kurze Passage über Kreditrisiken.".to_string(), line.repeat(20), line.repeat(200)] {
         let want = cpu.embed_query(&model, &text).unwrap();
