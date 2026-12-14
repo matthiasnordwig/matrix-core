@@ -14,6 +14,14 @@
 //! `Coreml` are slower or fail — measurements in `imp` below.
 //! Smoke run: `core/examples/rerank_smoke.rs`.
 
+/// The reranker's graph in `model_dir`: `model.onnx` beside `tokenizer.json`, or in the subfolder `onnx/` (the
+/// layout of Hugging Face repositories; the app lists such folders as models, `model_folder/onnx.rs`).
+pub fn model_file(model_dir: &std::path::Path) -> std::path::PathBuf {
+    let top = model_dir.join("model.onnx");
+    let sub = model_dir.join("onnx").join("model.onnx");
+    if !top.is_file() && sub.is_file() { sub } else { top }
+}
+
 /// Pure rank-merge (RETRIEVAL_QUALITY_PLAN.md AP3): given the reranker scores
 /// for `n` candidates, return the indices of the `top_k` highest-scoring
 /// candidates, score-descending. Stable on ties (lower original index first); NaN
@@ -106,7 +114,7 @@ mod imp {
         // non-apple targets (Linux release build) deliberately ignore it (CPU).
         #[cfg_attr(not(target_vendor = "apple"), allow(unused_variables))]
         pub fn load(model_dir: &Path, execution_provider: Option<ExecutionProvider>) -> Result<Self> {
-            let model_path = model_dir.join("model.onnx");
+            let model_path = super::model_file(model_dir);
             let tokenizer_path = model_dir.join("tokenizer.json");
 
             #[cfg_attr(not(target_vendor = "apple"), allow(unused_mut))]
@@ -269,6 +277,20 @@ mod tests {
         assert_eq!(cut_query("äöü", &[(0, 2), (2, 99)], 1), "ä");
         // The question never takes the whole window: the passage keeps at least half.
         assert!(MAX_QUERY_TOKENS * 2 <= MAX_SEQ_LEN && MAX_QUERY_TOKENS > 0);
+    }
+
+    /// A reranker folder in the Hugging Face layout keeps its graph in `onnx/`; a flat one beside the tokenizer.
+    #[test]
+    fn the_graph_is_found_beside_the_tokenizer_or_in_onnx() {
+        let d = std::env::temp_dir().join(format!("matrix-rerank-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("onnx")).unwrap();
+        assert_eq!(super::model_file(&d), d.join("model.onnx"), "nothing there: the flat name (the error names it)");
+        std::fs::write(d.join("onnx").join("model.onnx"), b"x").unwrap();
+        assert_eq!(super::model_file(&d), d.join("onnx").join("model.onnx"));
+        std::fs::write(d.join("model.onnx"), b"x").unwrap();
+        assert_eq!(super::model_file(&d), d.join("model.onnx"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
