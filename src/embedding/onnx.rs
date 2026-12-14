@@ -15,7 +15,12 @@
 //!   the declared last dim, default 512) — text-only use.
 //! - models with external weights (`<model>.onnx_data`/`.data` next to the
 //!   `.onnx`) need nothing extra: the session loads from the file path, so ORT
-//!   resolves the sidecar relative to the model's directory.
+//!   resolves the sidecar relative to the model's directory. ORT (≥ 1.2x, a
+//!   guard against model files that read other files) refuses a weights file
+//!   whose resolved path lies outside the model's folder: a link to the whole
+//!   folder works, so do links for every file into one folder (Hugging Face's
+//!   cache), a link for the weights alone does not. [`weights_linked_outside`]
+//!   names such a file so the app can say so (services `localembed.rs`).
 //!
 //! Models without these inputs/outputs (jina-de) take the unchanged path.
 //! `embed_with_features` fills `image_features` for real (image embedding via
@@ -61,6 +66,28 @@ impl<R> From<ort::Error<R>> for CoreError {
     fn from(e: ort::Error<R>) -> Self {
         CoreError::Embedding(e.to_string())
     }
+}
+
+/// A weights file beside `model_path` (`*.onnx_data`, `*.data`) that is a link whose target ONNX Runtime does not
+/// read: outside the model's folder after resolving links, and outside the folder the model file itself links into
+/// (ORT's second chance for a linked model file). `(file name, target)`; `None` when every weights file is readable
+/// that way. Pure file-system check, no ORT.
+pub fn weights_linked_outside(model_path: &std::path::Path) -> Option<(String, String)> {
+    let dir = model_path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    let mut allowed = vec![std::fs::canonicalize(dir).ok()?];
+    if model_path.is_symlink() {
+        allowed.extend(std::fs::canonicalize(model_path).ok().and_then(|p| p.parent().map(std::path::Path::to_path_buf)));
+    }
+    std::fs::read_dir(dir).ok()?.flatten().find_map(|entry| {
+        let path = entry.path();
+        let weights = path.extension().is_some_and(|e| e == "onnx_data" || e == "data");
+        if !weights || !path.is_symlink() {
+            return None;
+        }
+        let target = std::fs::canonicalize(&path).ok()?;
+        let readable = allowed.iter().any(|a| target.starts_with(a));
+        (!readable).then(|| (entry.file_name().to_string_lossy().into_owned(), target.to_string_lossy().into_owned()))
+    })
 }
 
 pub struct OrtEmbedder {
