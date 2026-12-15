@@ -29,4 +29,4 @@ Heading-Vererbung, lenient JSON). `structural.rs` (Line-Gap/Heading-Regex/Backwa
 Merge) wird per synthetischen Fixture-PDFs getestet, erzeugt zur Testzeit über
 `pdf_oxide::api::Pdf::from_markdown` (keine separate PDF-Writer-Dependency nötig,
 da dasselbe Crate schreibt und liest). Bei Änderungen an obigem: Tests zuerst
-laufen lassen (`cargo test --lib chunking`), bei neuer Logik ergänzen.
+laufen lassen (über `testlauf.py` mit `--lib chunking`), bei neuer Logik ergänzen.

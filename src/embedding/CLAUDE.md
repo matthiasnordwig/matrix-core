@@ -12,6 +12,6 @@ Harte Regeln (Embedding-Raum-Isolation, gelockt in `HANDBUCH.md` §2):
 
 Vor dem Lesen ganzer Dateien: `grep -n "^pub fn \|^fn \|^pub struct \|^pub trait " *.rs`.
 
-**Tests:** bei Änderungen `cargo test --lib embedding` (in `core/`). `tests.rs` prüft mit Fake-Embedder über zwei
+**Tests:** bei Änderungen über `testlauf.py` mit `--lib embedding` (in `core/`). `tests.rs` prüft mit Fake-Embedder über zwei
 Modelle/Dimensionen, dass nie cross-space verglichen wird (auch hybrid); Bildliste `tests_images.rs`, Herkunft
 `tests_provenance.rs`, Sprachen `tests_language.rs`. Smoke Reranker: `core/examples/rerank_smoke.rs`.

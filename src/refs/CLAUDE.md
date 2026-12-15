@@ -1,11 +1,10 @@
 # refs/ — Lokaler Kontext
 
-Volle Doku: [`handbuch/core.md`](../../../handbuch/core.md), Abschnitt „refs/" (AP2,
-RETRIEVAL_QUALITY_PLAN.md).
+Volle Doku: [`handbuch/core.md`](../../../handbuch/core.md), Abschnitt „refs/".
 
 Deterministischer (kein LLM, kein Netz) Parser für Normverweise:
 `parse_refs(text) -> Vec<NormRef>` (delegiert an `parse_refs_with(text,
-&RefLexicon)` — das Kürzel-/Langform-Vokabular ist seit TOOL_TIER Teil B ein
+&RefLexicon)` — das Kürzel-/Langform-Vokabular ist ein
 Wert: `RefLexicon::builtin()` = KNOWN + BUILTIN_LONG_FORMS, DB-geladene
 Registry via `db::Database::ref_lexicon()`/Tabelle `ref_abbreviations`;
 `builtin_seed_entries()` ist die Seed-Quelle für services::seed).
@@ -36,5 +35,5 @@ Konsumiert von `db/chunk_refs.rs` (Ableitung + Persistenz).
 
 **Tests:** `tests.rs` (table-driven): ≥20 Positiv- (echte MaRisk/DORA/KWG/GwG-
 Formulierungen inkl. Abs./Satz/Nr.), ≥8 Negativfälle. Bei Muster-Änderungen
-`cargo test --lib refs` laufen lassen; neue Muster/Kürzel immer mit Positiv- UND
+die Tests über `testlauf.py` mit `--lib refs` laufen lassen; neue Muster/Kürzel immer mit Positiv- UND
 Negativfall ergänzen.
