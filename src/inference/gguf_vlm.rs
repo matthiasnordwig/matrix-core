@@ -25,6 +25,7 @@
 
 use std::ffi::CString;
 use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use llama_cpp_2::context::params::{KvCacheType, LlamaContextParams};
@@ -95,8 +96,13 @@ impl Projector {
     /// Answer `prompt` about the pictures `images` (encoded JPEG/PNG bytes, in order);
     /// at most `max_tokens` of answer. `kv_quantization` as for the chat engine
     /// (`Q8_0` / `Q4_0`, else F16). The context is sized to this call
-    /// (`vlm_prompt::context_for`), at most the engine's window.
-    pub fn describe_pictures(&self, images: &[&[u8]], prompt: &str, max_tokens: u32, kv_quantization: Option<&str>, cpu_threads: Option<i64>) -> Result<VisionAnswer, String> {
+    /// (`vlm_prompt::context_for`), at most the engine's window. `stop` is checked before the pictures
+    /// are read and before every answer token (as in the chat engine, `gguf.rs`): once set, the call
+    /// ends with `Err("cancelled")`. Reading the pictures themselves (`eval_chunks`) is one llama.cpp
+    /// call and runs to its end.
+    #[allow(clippy::too_many_arguments)]
+    pub fn describe_pictures(&self, images: &[&[u8]], prompt: &str, max_tokens: u32, kv_quantization: Option<&str>, cpu_threads: Option<i64>, stop: &AtomicBool) -> Result<VisionAnswer, String> {
+        let stopped = || stop.load(Ordering::Relaxed);
         let mut mtmd = self.mtmd.lock().unwrap_or_else(|p| p.into_inner());
         let model = self.engine.model();
         let n_ctx_max = self.engine.n_ctx();
@@ -141,6 +147,9 @@ impl Projector {
         if let Some(t) = cpu_threads {
             ctx_params = ctx_params.with_n_threads(t as i32).with_n_threads_batch(t as i32);
         }
+        if stopped() {
+            return Err("cancelled".to_string());
+        }
         let mut ctx = model.new_context(backend, ctx_params).map_err(|e| format!("context create: {e}"))?;
         let mut n_past = chunks
             .eval_chunks(&mut mtmd, &mut ctx, 0, 0, batch as i32, true)
@@ -156,6 +165,9 @@ impl Projector {
         let mut step = LlamaBatch::new(1, 1);
         let mut idx = -1;
         let hit_limit = super::generation::write_until_limit(max_tokens, || {
+            if stopped() {
+                return Err("cancelled".to_string());
+            }
             let tok = sampler.sample(&ctx, idx);
             if model.vocab().is_eog(tok) {
                 return Ok(false);
