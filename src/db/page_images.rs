@@ -219,14 +219,16 @@ impl Database {
         )?)
     }
 
-    /// Documents of a context marked by [`Self::mark_image_description_declined`].
-    pub fn image_description_declined_documents(&self, context_id: i64) -> Result<Vec<i64>> {
+    /// Documents of a context marked by [`Self::mark_image_description_declined`], each with its note (which model
+    /// declined: the app takes a picture up once more when another model describes now).
+    pub fn image_description_declined_documents(&self, context_id: i64) -> Result<Vec<(i64, String)>> {
         let mut stmt = self.conn.prepare(
-            "SELECT DISTINCT document_id FROM chunks WHERE context_id = ?1 AND json_valid(metadata)
-                 AND json_extract(metadata, '$.image_description') IS NOT NULL ORDER BY document_id",
+            "SELECT document_id, MAX(json_extract(metadata, '$.image_description')) FROM chunks
+              WHERE context_id = ?1 AND json_valid(metadata) AND json_extract(metadata, '$.image_description') IS NOT NULL
+              GROUP BY document_id ORDER BY document_id",
         )?;
-        let rows = stmt.query_map([context_id], |r| r.get(0))?;
-        Ok(rows.collect::<rusqlite::Result<Vec<i64>>>()?)
+        let rows = stmt.query_map([context_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<(i64, String)>>>()?)
     }
 
     /// Record the describe job's outcome for a page image (`described` /

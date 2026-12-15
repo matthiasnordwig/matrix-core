@@ -281,7 +281,10 @@ fn declined_image_descriptions_are_remembered_on_the_chunks() {
     assert!(db.image_description_declined_documents(ctx).unwrap().is_empty());
 
     assert_eq!(db.mark_image_description_declined(doc, "declined by m").unwrap(), 2);
-    assert_eq!(db.image_description_declined_documents(ctx).unwrap(), vec![doc]);
+    assert_eq!(db.image_description_declined_documents(ctx).unwrap(), vec![(doc, "declined by m".to_string())]);
+    // A later decline replaces the note (the app records the models that declined in it).
+    db.mark_image_description_declined(doc, "declined by m\nn").unwrap();
+    assert_eq!(db.image_description_declined_documents(ctx).unwrap(), vec![(doc, "declined by m\nn".to_string())]);
     let texts: Vec<String> = db.list_chunks(ctx, true).unwrap().into_iter().map(|c| c.text).collect();
     assert_eq!(texts, vec!["# a.png".to_string(), "Image: a.png".to_string()], "text untouched");
 

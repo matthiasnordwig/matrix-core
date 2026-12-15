@@ -690,7 +690,8 @@ pub struct PageImage {
     pub width: i64,
     pub height: i64,
     pub created_at: i64,
-    /// Describe state of a PDF graphics page (v64: `described`|`declined`) and the model that answered.
+    /// Describe state of a PDF graphics page or video still (v64: `described`|`declined`) and the model that answered;
+    /// for `declined` the models that declined, one per line (the app gives another model one more try).
     pub description_state: Option<String>,
     pub description_model: Option<String>,
 }
