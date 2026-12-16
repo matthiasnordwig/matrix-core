@@ -266,8 +266,11 @@ fn rows_noted_after_a_point_count_once_they_went_out() {
 #[test]
 fn one_program_holds_the_lease() {
     let db = Database::open_in_memory().unwrap();
+    assert_eq!(db.evidence_lease_holder(0).unwrap(), None);
     assert!(db.try_evidence_lease("a", 1_000, 60_000).unwrap());
     assert!(!db.try_evidence_lease("b", 2_000, 60_000).unwrap(), "a holds it");
+    assert_eq!(db.evidence_lease_holder(2_000).unwrap().as_deref(), Some("a"), "the holder named");
+    assert_eq!(db.evidence_lease_holder(61_001).unwrap(), None, "an expired lease names nobody");
     assert!(db.try_evidence_lease("a", 30_000, 60_000).unwrap(), "renewed by its holder");
     assert!(!db.try_evidence_lease("b", 89_999, 60_000).unwrap());
     assert!(db.try_evidence_lease("b", 90_001, 60_000).unwrap(), "expired: b takes it");

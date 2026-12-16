@@ -239,6 +239,15 @@ impl Database {
         Ok(n > 0)
     }
 
+    /// Who holds an unexpired lease on the proofs' pass at `now` (ms): the caller takes over one of a program that no
+    /// longer runs (app `lease_holder.rs`).
+    pub fn evidence_lease_holder(&self, now: i64) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT holder FROM evidence_lease WHERE id = 1 AND expires_at >= ?1", [now], |r| r.get(0))
+            .optional()?)
+    }
+
     /// Gives the lease back at the end of a pass (only `holder`'s): another program, or this one restarted, may work at
     /// once instead of waiting until it expires; only a program that died mid-pass leaves it to run out.
     pub fn release_evidence_lease(&self, holder: &str) -> Result<()> {
