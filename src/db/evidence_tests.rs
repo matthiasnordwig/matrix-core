@@ -591,3 +591,15 @@ fn migration_to_v93_keeps_the_cases() {
     let (n, note): (i64, Option<String>) = conn.query_row("SELECT COUNT(*), MAX(note_enc) FROM evidence_cases", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
     assert_eq!((n, note), (1, None));
 }
+
+/// `ingested_at_of` names the documents that are still there with their read time, a deleted one not at all.
+#[test]
+fn ingested_at_of_names_only_documents_still_there() {
+    let db = Database::open_in_memory().unwrap();
+    let ctx = context(&db, "Shelf");
+    let (a, b) = (document(&db, ctx, "a.md"), document(&db, ctx, "b.md"));
+    let at_a = db.document(a).unwrap().unwrap().ingested_at;
+    db.delete_document(b).unwrap();
+    assert_eq!(db.ingested_at_of(&[b, a, 999]).unwrap(), vec![(a, at_a)]);
+    assert_eq!(db.ingested_at_of(&[]).unwrap(), vec![]);
+}

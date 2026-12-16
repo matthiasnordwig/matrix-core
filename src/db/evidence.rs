@@ -417,6 +417,16 @@ impl Database {
         Ok(ids.len())
     }
 
+    /// When the documents `ids` that still exist were read (`ingested_at`, seconds): `(id, ingested_at)`, without their
+    /// text — the „stamp soon“ window (app `evidence/worker.rs` `Soon::asked`) asks every minute for half an hour.
+    pub fn ingested_at_of(&self, ids: &[i64]) -> Result<Vec<(i64, i64)>> {
+        let json = serde_json::to_string(ids).unwrap_or_else(|_| "[]".into());
+        let mut stmt =
+            self.conn.prepare("SELECT id, ingested_at FROM documents WHERE id IN (SELECT value FROM json_each(?1)) ORDER BY id")?;
+        let rows = stmt.query_map([json], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     /// Documents without any place (added by an older program) and without a proof: `(document, collection)`. Their
     /// copy kept under `originals/` is hashed once in the background (plan 5.7).
     pub fn documents_without_place_or_evidence(&self, limit: i64) -> Result<Vec<(i64, i64)>> {
