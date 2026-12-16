@@ -35,15 +35,28 @@ fn a_savepoint_whose_release_fails_is_rolled_back_and_closed() {
 }
 
 #[test]
-fn a_nested_savepoint_whose_release_fails_leaves_the_outer_transaction_to_its_owner() {
+fn an_inner_failure_rolls_back_only_its_savepoint_and_the_outer_transaction_keeps_its_writes() {
     let db = db_with_deferred_key();
+    let parents = |db: &Database| -> Vec<i64> {
+        let mut st = db.conn.prepare("SELECT id FROM parent ORDER BY id").unwrap();
+        st.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect()
+    };
     db.begin_transaction().unwrap();
     db.conn.execute("INSERT INTO parent(id) VALUES (1)", []).unwrap();
-    let res: Result<(), CoreError> = db.in_savepoint("t", || Ok(()));
-    assert!(res.is_ok());
+    let kept: Result<(), CoreError> = db.in_savepoint("inner_ok", || {
+        db.conn.execute("INSERT INTO parent(id) VALUES (2)", [])?;
+        Ok(())
+    });
+    assert!(kept.is_ok());
+    let failed: Result<(), CoreError> = db.in_savepoint("inner_fails", || {
+        db.conn.execute("INSERT INTO parent(id) VALUES (3)", [])?;
+        Err(CoreError::NotFound("inner step".into()))
+    });
+    assert!(failed.is_err());
     assert!(!db.conn.is_autocommit(), "the caller's transaction stays open");
+    assert_eq!(parents(&db), vec![1, 2], "only the failed savepoint's write is gone");
     db.commit_transaction().unwrap();
-    assert_eq!(db.conn.query_row("SELECT COUNT(*) FROM parent", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    assert_eq!(parents(&db), vec![1, 2]);
 }
 
 #[test]
