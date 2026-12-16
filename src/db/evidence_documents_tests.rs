@@ -6,7 +6,8 @@
 //! carrying a collection names its own document; a bundle links a received row to each document it arrives for, a
 //! restored backup leaves the links as they are (its document is found by the checksum alone); a row a case shows
 //! stays when its document's content changes before it went out; a file read by a folder update still running is a
-//! candidate at once, one replacing a document at the same path only once the update confirmed it.
+//! candidate at once, one replacing a document at the same path only once the update confirmed it. `ingested_at_of` names only
+//! documents still there.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -416,4 +417,16 @@ fn a_file_being_read_is_a_candidate_unless_it_replaces_one() {
     assert_eq!(docs(&db), vec![Some(old), Some(fresh), Some(entry1), Some(entry2)], "new files at once, the replacing version not yet");
     db.confirm_pending_sources(ctx, &[again]).unwrap();
     assert_eq!(docs(&db), vec![Some(old), Some(fresh), Some(again), Some(entry1), Some(entry2)], "the replacing version once the job confirmed it");
+}
+
+/// `ingested_at_of` names the documents that are still there with their read time, a deleted one not at all.
+#[test]
+fn ingested_at_of_names_only_documents_still_there() {
+    let db = Database::open_in_memory().unwrap();
+    let ctx = context(&db, "Shelf");
+    let (a, b) = (document(&db, ctx, "a.md"), document(&db, ctx, "b.md"));
+    let at_a = db.document(a).unwrap().unwrap().ingested_at;
+    db.delete_document(b).unwrap();
+    assert_eq!(db.ingested_at_of(&[b, a, 999]).unwrap(), vec![(a, at_a)]);
+    assert_eq!(db.ingested_at_of(&[]).unwrap(), vec![]);
 }
