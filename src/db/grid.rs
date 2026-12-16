@@ -154,10 +154,11 @@ impl Database {
         )?)
     }
 
-    /// All chat cells for a run, ordered by row.
+    /// All chat cells for a run in the table's order: by passage number, and rows numbered downwards — a file's rows
+    /// (-1, -2, …) and a paired device's passages (virtual ids, more negative further on) — by their distance from 0.
     pub fn list_grid_chat_results(&self, run_id: &str) -> Result<Vec<GridChatResult>> {
         let mut stmt = self.conn.prepare(
-            "SELECT * FROM grid_chat_results WHERE run_id = ?1 ORDER BY row_ref_id",
+            "SELECT * FROM grid_chat_results WHERE run_id = ?1 ORDER BY abs(row_ref_id), row_ref_id",
         )?;
         let rows = stmt.query_map([run_id], row_to_chat_result)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)

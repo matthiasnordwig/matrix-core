@@ -1,5 +1,5 @@
 //! schema_v76: `cell_sources` of a grid result — written by `set_grid_cell_sources`, read back with
-//! the row, cleared when the row is written again (a re-run must not keep the old answer's origins).
+//! the row, cleared when the row is written again (a re-run must not keep the old answer's origins); the order rows come back in.
 
 use super::models::*;
 use super::Database;
@@ -79,4 +79,29 @@ fn deleting_a_document_takes_its_table_rows_out() {
     assert!(db.delete_document(doc_id).unwrap());
     let left: Vec<String> = db.list_grid_chat_results("run-doc").unwrap().into_iter().map(|r| r.row_uid).collect();
     assert_eq!(left, vec!["other".to_string()]);
+}
+
+/// Rows numbered downwards (a file's rows -1, -2, …; a paired device's passages under virtual ids) come back in their
+/// table's order, as rows of passages do: after a restart or under “Earlier runs” they stood reversed.
+mod order {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+        #[test]
+        fn rows_come_back_in_the_tables_order(ids in proptest::collection::btree_set(1i64..(1 << 40), 1..12), down in any::<bool>()) {
+            let db = Database::open_in_memory().unwrap();
+            let ids: Vec<i64> = ids.into_iter().map(|i| if down { -i } else { i }).collect();
+            for &id in ids.iter().rev() {
+                db.upsert_grid_chat_result(&GridChatUpsert {
+                    run_id: "r".into(), row_uid: id.to_string(), row_ref_type: RowRefType::Chunk, row_ref_id: id, prompt: "p".into(),
+                    columns_context: None, retrieved_refs: None, response: None, status: ChatStatus::Queued, error: None,
+                    prompt_snapshot: None, row_source_text: None,
+                }).unwrap();
+            }
+            let got: Vec<i64> = db.list_grid_chat_results("r").unwrap().into_iter().map(|r| r.row_ref_id).collect();
+            prop_assert_eq!(got, ids);
+        }
+    }
 }
