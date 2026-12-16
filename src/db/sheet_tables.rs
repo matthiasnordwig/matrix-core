@@ -174,18 +174,7 @@ impl Database {
             note: c.note.clone(),
             example: c.example.clone(),
         }));
-        self.conn.execute_batch("SAVEPOINT create_sheet_table")?;
-        let res = self.create_sheet_table_inner(t, &columns);
-        match res {
-            Ok(info) => {
-                self.conn.execute_batch("RELEASE create_sheet_table")?;
-                Ok(info)
-            }
-            Err(e) => {
-                let _ = self.conn.execute_batch("ROLLBACK TO create_sheet_table; RELEASE create_sheet_table");
-                Err(e)
-            }
-        }
+        self.in_savepoint("create_sheet_table", || self.create_sheet_table_inner(t, &columns))
     }
 
     fn create_sheet_table_inner(&self, t: &NewSheetTable, columns: &[SheetColumnInfo]) -> Result<SheetTableInfo> {
@@ -302,18 +291,7 @@ impl Database {
 
     /// Run `f` (a delete) together with dropping the sheet tables it orphans, in one savepoint.
     pub(crate) fn with_sheet_drop<T>(&self, filter: &str, id: i64, f: impl FnOnce() -> Result<T>) -> Result<T> {
-        self.conn.execute_batch("SAVEPOINT drop_sheets")?;
-        let res = self.drop_sheet_tables_where(filter, id).and_then(|_| f());
-        match res {
-            Ok(v) => {
-                self.conn.execute_batch("RELEASE drop_sheets")?;
-                Ok(v)
-            }
-            Err(e) => {
-                let _ = self.conn.execute_batch("ROLLBACK TO drop_sheets; RELEASE drop_sheets");
-                Err(e)
-            }
-        }
+        self.in_savepoint("drop_sheets", || self.drop_sheet_tables_where(filter, id).and_then(|_| f()))
     }
 }
 

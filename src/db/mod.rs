@@ -417,8 +417,12 @@ impl Database {
         self.conn.execute_batch("BEGIN TRANSACTION").map_err(CoreError::Sqlite)
     }
     
+    /// A failed commit (disk full) rolls back: SQLite would keep the transaction open (`savepoint.rs`).
     pub fn commit_transaction(&self) -> Result<()> {
-        self.conn.execute_batch("COMMIT").map_err(CoreError::Sqlite)
+        self.conn.execute_batch("COMMIT").map_err(|e| {
+            let _ = self.conn.execute_batch("ROLLBACK");
+            CoreError::Sqlite(e)
+        })
     }
 
     pub fn rollback_transaction(&self) -> Result<()> {
@@ -428,6 +432,8 @@ impl Database {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod savepoint_tests;
 #[cfg(test)]
 mod tests_props;
 #[cfg(test)]
