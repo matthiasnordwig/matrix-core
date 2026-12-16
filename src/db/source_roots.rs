@@ -199,6 +199,11 @@ impl Database {
         Ok(self.conn.execute("UPDATE source_roots SET access = ?2 WHERE id = ?1", params![id, access])? > 0)
     }
 
+    /// The drive the root lies on (`volume`, as at adding): set again when the folder was chosen anew elsewhere.
+    pub fn set_source_root_volume(&self, id: i64, volume: Option<&str>) -> Result<bool> {
+        Ok(self.conn.execute("UPDATE source_roots SET volume = ?2 WHERE id = ?1", params![id, volume])? > 0)
+    }
+
     /// Every file of the root was read at `at`.
     pub fn set_source_root_complete(&self, id: i64, at: Option<i64>) -> Result<bool> {
         Ok(self.conn.execute("UPDATE source_roots SET complete_at = ?2 WHERE id = ?1", params![id, at])? > 0)

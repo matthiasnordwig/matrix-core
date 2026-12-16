@@ -143,7 +143,7 @@ fn a_roots_counts_are_its_own_places_only() {
 }
 
 #[test]
-fn rewriting_a_roots_path_moves_only_its_places() {
+fn rewriting_a_roots_path_moves_only_its_places_and_its_drive_is_set_anew() {
     let db = Database::open_in_memory().unwrap();
     let ctx = context(&db, "A");
     let r = db.add_app_root(ctx, "/old/Docs", None, &[], None).unwrap();
@@ -159,6 +159,10 @@ fn rewriting_a_roots_path_moves_only_its_places() {
     assert_eq!(db.hashed_files(ctx).unwrap()[0].path, "/new/Docs/raw.bin");
     assert_eq!(db.source_root(r).unwrap().unwrap().path, "/new/Docs");
     assert_eq!(version(&db), before, "moving paths changes no search result");
+    assert!(db.set_source_root_volume(r, Some("smb:srv/share")).unwrap());
+    assert_eq!(db.source_root(r).unwrap().unwrap().volume.as_deref(), Some("smb:srv/share"));
+    assert!(db.set_source_root_volume(r, None).unwrap());
+    assert_eq!(db.source_root(r).unwrap().unwrap().volume, None);
 }
 
 #[test]
