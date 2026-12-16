@@ -34,6 +34,7 @@ pub mod chunks;
 pub mod chunk_refs;
 pub mod chunk_kinds;
 mod chunk_duplicates;
+mod chunk_pages;
 #[cfg(test)]
 mod chunk_duplicates_tests;
 pub mod collection_summary;
