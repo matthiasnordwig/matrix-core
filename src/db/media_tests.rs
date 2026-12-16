@@ -289,7 +289,11 @@ fn videos_with_undescribed_scenes_follow_text_and_description_state() {
     db.set_page_description_state(still, "declined", "vlm").unwrap();
     assert!(db.videos_with_undescribed_scenes(ctx, false).unwrap().is_empty(), "declined: not again");
     assert_eq!(db.videos_with_undescribed_scenes(ctx, true).unwrap(), vec![doc], "unless asked to retry");
+    assert_eq!(db.videos_with_scenes_declined_once(ctx).unwrap(), vec![(doc, "vlm".to_string())], "declined by one model");
+    db.set_page_description_state(still, "declined", "vlm\nother").unwrap();
+    assert!(db.videos_with_scenes_declined_once(ctx).unwrap().is_empty(), "declined by two: for good");
     db.set_page_description_state(still, "described", "vlm").unwrap();
     assert!(db.videos_with_undescribed_scenes(ctx, true).unwrap().is_empty());
+    assert!(db.videos_with_scenes_declined_once(ctx).unwrap().is_empty());
     assert!(db.videos_with_undescribed_scenes(ctx + 1, true).unwrap().is_empty(), "other collection");
 }

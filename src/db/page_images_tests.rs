@@ -282,6 +282,8 @@ fn declined_image_descriptions_are_remembered_on_the_chunks() {
 
     assert_eq!(db.mark_image_description_declined(doc, "declined by m").unwrap(), 2);
     assert_eq!(db.image_description_declined_documents(ctx).unwrap(), vec![(doc, "declined by m".to_string())]);
+    assert_eq!(db.image_description_note(doc).unwrap().as_deref(), Some("declined by m"));
+    assert_eq!(db.image_description_note(doc + 1).unwrap(), None);
     // A later decline replaces the note (the app records the models that declined in it).
     db.mark_image_description_declined(doc, "declined by m\nn").unwrap();
     assert_eq!(db.image_description_declined_documents(ctx).unwrap(), vec![(doc, "declined by m\nn".to_string())]);
@@ -291,6 +293,7 @@ fn declined_image_descriptions_are_remembered_on_the_chunks() {
     // A stored description replaces the chunks, and the mark goes with them.
     db.replace_image_document_text(doc, "# a.png\n", &[chunk(ctx, doc, 0, "# a.png", 0)]).unwrap();
     assert!(db.image_description_declined_documents(ctx).unwrap().is_empty());
+    assert_eq!(db.image_description_note(doc).unwrap(), None);
 }
 
 #[test]

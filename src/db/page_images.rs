@@ -219,8 +219,18 @@ impl Database {
         )?)
     }
 
+    /// The note of document `document_id` set by [`Self::mark_image_description_declined`], if any.
+    pub fn image_description_note(&self, document_id: i64) -> Result<Option<String>> {
+        Ok(self.conn.query_row(
+            "SELECT MAX(json_extract(metadata, '$.image_description')) FROM chunks WHERE document_id = ?1 AND json_valid(metadata)",
+            [document_id],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Documents of a context marked by [`Self::mark_image_description_declined`], each with its note (which model
-    /// declined: the app takes a picture up once more when another model describes now).
+    /// declined: the app takes a picture up once more when another model describes now). The mark sets the same note
+    /// on all passages of a document at once; `MAX` only picks one of them.
     pub fn image_description_declined_documents(&self, context_id: i64) -> Result<Vec<(i64, String)>> {
         let mut stmt = self.conn.prepare(
             "SELECT document_id, MAX(json_extract(metadata, '$.image_description')) FROM chunks

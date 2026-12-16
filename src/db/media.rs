@@ -163,6 +163,21 @@ impl Database {
         Ok(ids.collect::<rusqlite::Result<Vec<i64>>>()?)
     }
 
+    /// The videos of collection `context_id` with a scene still that has no text yet and was declined by exactly one
+    /// model so far (`description_model` one line), with that model: the app gives such a scene one try with another
+    /// model. A still declined by two models is never listed, so it costs nothing any more.
+    pub fn videos_with_scenes_declined_once(&self, context_id: i64) -> Result<Vec<(i64, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT s.document_id, trim(p.description_model)
+               FROM media_segments s JOIN documents d ON d.id = s.document_id JOIN page_images p ON p.id = s.page_image_id
+              WHERE d.context_id = ?1 AND s.kind = 'scene' AND trim(s.text) = '' AND p.description_state = 'declined'
+                AND trim(coalesce(p.description_model, '')) <> '' AND instr(p.description_model, char(10)) = 0
+              ORDER BY s.document_id",
+        )?;
+        let rows = stmt.query_map([context_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<(i64, String)>>>()?)
+    }
+
     fn update_media<T>(&self, id: i64, f: impl FnOnce(&mut MediaDocument) -> T) -> Result<T> {
         self.in_savepoint("media_update", || {
             let mut m = self.media_document(id)?.ok_or_else(|| CoreError::NotFound(format!("media document {id}")))?;
