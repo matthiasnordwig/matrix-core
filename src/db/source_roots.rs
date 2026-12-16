@@ -106,6 +106,21 @@ pub fn rewrite_prefix(path: &str, from: &str, to: &str) -> Option<String> {
     }
 }
 
+/// The last name of a root's path, with either separator (`C:\Docs` on Windows, `/old/Docs` elsewhere).
+fn last_name(path: &str) -> &str {
+    path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or("")
+}
+
+/// A root's pattern after the root was renamed from `old` to `new`: a pattern with `/` that starts with the root's own
+/// name (every skip pattern, `skip_pattern` in services, and a user's `Docs/Archive`) follows the new name; the rest
+/// stays as it is. Names compare case-insensitively, like the patterns match (`excludes.rs`).
+pub fn renamed_pattern(pattern: &str, old: &str, new: &str) -> String {
+    match pattern.split_once('/') {
+        Some((head, rest)) if !old.is_empty() && head.to_lowercase() == old.to_lowercase() => format!("{new}/{rest}"),
+        _ => pattern.to_string(),
+    }
+}
+
 impl Database {
     /// Remember a file or folder `add_files` of the stand-alone program read for `context_id`. Again for the
     /// same path: `recursive` only widens (a recursive add stays recursive).
@@ -217,8 +232,9 @@ impl Database {
         )? > 0)
     }
 
-    /// The root now lies at `to` (a bookmark resolved elsewhere): its path and the paths of its own places move
-    /// with it in one savepoint; `root_id` stays. Returns the places moved.
+    /// The root now lies at `to` (a bookmark resolved elsewhere, or chosen again): its path and the paths of its own
+    /// places move with it in one savepoint; `root_id` stays. A new last name takes the root's patterns along
+    /// ([`renamed_pattern`]), so a file deleted in Matrix stays skipped. Returns the places moved.
     pub fn rewrite_root_path(&self, id: i64, to: &str) -> Result<usize> {
         let Some(root) = self.source_root(id)? else { return Ok(0) };
         if root.path == to {
@@ -226,6 +242,13 @@ impl Database {
         }
         self.in_savepoint("rewrite_root_path", || -> Result<usize> {
             self.conn.execute("UPDATE source_roots SET path = ?2 WHERE id = ?1", params![id, to])?;
+            let (old, new) = (last_name(&root.path), last_name(to));
+            if old != new {
+                let excludes: Vec<String> = root.excludes.iter().map(|p| renamed_pattern(p, old, new)).collect();
+                if excludes != root.excludes {
+                    self.set_source_root_excludes(id, &excludes)?;
+                }
+            }
             let mut moved = 0;
             for table in ["source_files", "hashed_files"] {
                 let rows: Vec<(i64, String)> = {

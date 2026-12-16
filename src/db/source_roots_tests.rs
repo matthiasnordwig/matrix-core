@@ -5,7 +5,7 @@
 
 use proptest::prelude::*;
 
-use super::source_roots::{rewrite_prefix, root_for};
+use super::source_roots::{renamed_pattern, rewrite_prefix, root_for};
 use crate::db::models::*;
 use crate::db::Database;
 
@@ -163,6 +163,37 @@ fn rewriting_a_roots_path_moves_only_its_places_and_its_drive_is_set_anew() {
     assert_eq!(db.source_root(r).unwrap().unwrap().volume.as_deref(), Some("smb:srv/share"));
     assert!(db.set_source_root_volume(r, None).unwrap());
     assert_eq!(db.source_root(r).unwrap().unwrap().volume, None);
+}
+
+#[test]
+fn a_renamed_root_takes_its_own_patterns_along_and_a_moved_one_keeps_them() {
+    let db = Database::open_in_memory().unwrap();
+    let ctx = context(&db, "A");
+    let mine = ["*.tmp", "Docs/a/x.md", "docs/Archive", "Other/Docs/y.md", "Docsy/z.md"].map(String::from);
+    let r = db.add_app_root(ctx, "/old/Docs", None, &mine, None).unwrap();
+    db.rewrite_root_path(r, "/new/Docs").unwrap();
+    assert_eq!(db.source_root(r).unwrap().unwrap().excludes, mine, "moved under the same name: nothing to follow");
+    db.rewrite_root_path(r, "/new/Docs 2024/").unwrap();
+    let want = ["*.tmp", "Docs 2024/a/x.md", "Docs 2024/Archive", "Other/Docs/y.md", "Docsy/z.md"].map(String::from);
+    assert_eq!(db.source_root(r).unwrap().unwrap().excludes, want);
+    let w = db.add_app_root(ctx, r"C:\Users\a\Akten", None, &["Akten/b.pdf".to_string()], None).unwrap();
+    db.rewrite_root_path(w, r"D:\Akten alt").unwrap();
+    assert_eq!(db.source_root(w).unwrap().unwrap().excludes, ["Akten alt/b.pdf"], "Windows separators");
+}
+
+proptest! {
+    /// A pattern changes only by its first name and only when that is the root's old one; without `/` never.
+    #[test]
+    fn renamed_patterns_change_only_the_roots_own_name(head in "[A-Za-z ]{1,6}", rest in "[a-z/.]{0,8}", old in "[A-Za-z]{1,4}", new in "[A-Za-z ]{1,6}") {
+        let p = format!("{head}/{rest}");
+        let out = renamed_pattern(&p, &old, &new);
+        if head.to_lowercase() == old.to_lowercase() {
+            prop_assert_eq!(out, format!("{new}/{rest}"));
+        } else {
+            prop_assert_eq!(out, p);
+        }
+        prop_assert_eq!(renamed_pattern(&head, &old, &new), head.clone());
+    }
 }
 
 #[test]
