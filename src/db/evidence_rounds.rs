@@ -12,7 +12,7 @@ use rusqlite::{params, OptionalExtension};
 use super::evidence::err;
 use super::models::{NewRound, RoundBlock, RoundInfo, StampRound};
 use super::{CoreError, Database, Result};
-use crate::evidence::fields::hex;
+use crate::evidence::fields::{hex, unhex_bytes};
 use crate::evidence::keys::EvidenceKeys;
 
 const ROUND_COLUMNS: &str = "id, root, leaves, sent_at, calendars_enc, state, confirmed_by, checked_at, tries, key_gen";
@@ -26,11 +26,7 @@ fn read_calendars(text: &str) -> Result<BTreeMap<String, Vec<u8>>> {
     let m: BTreeMap<String, String> = serde_json::from_str(text)?;
     m.into_iter()
         .map(|(k, v)| {
-            let bytes = (0..v.len() / 2)
-                .map(|i| v.get(2 * i..2 * i + 2).and_then(|h| u8::from_str_radix(h, 16).ok()))
-                .collect::<Option<Vec<u8>>>()
-                .filter(|_| v.len() % 2 == 0)
-                .ok_or_else(|| err("calendar answer is no hex"))?;
+            let bytes = unhex_bytes(&v).ok_or_else(|| err("calendar answer is no hex"))?;
             Ok((k, bytes))
         })
         .collect()
@@ -198,10 +194,7 @@ impl Database {
         rows.into_iter()
             .map(|(round_id, enc, version)| {
                 let text = keys.open(version, "evidence_proofs", "proof_enc", proof_aad_id(evidence_id, round_id), &enc).map_err(err)?;
-                let path = (0..text.len() / 2)
-                    .map(|i| u8::from_str_radix(&text[2 * i..2 * i + 2], 16).ok())
-                    .collect::<Option<Vec<u8>>>()
-                    .ok_or_else(|| err("stored path is no hex"))?;
+                let path = unhex_bytes(&text).ok_or_else(|| err("stored path is no hex"))?;
                 Ok((self.stamp_round(keys, round_id)?, path))
             })
             .collect()

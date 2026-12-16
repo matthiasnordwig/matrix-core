@@ -211,6 +211,28 @@ fn second_round_takes_rows_whose_only_round_still_waits() {
     assert!(db.evidence_for_second_round(200).unwrap().is_empty());
 }
 
+/// Stored paths and calendar answers are read only as the lowercase hex they were written in: an odd last digit was
+/// dropped silently and `AB`/`+f` passed before (same reader as the fuzz target `gespeichert`).
+#[test]
+fn a_stored_path_or_calendar_answer_in_another_hex_form_is_refused() {
+    let db = Database::open_in_memory().unwrap();
+    let k = keys();
+    let mut rng = Rng(23);
+    let id = db.add_evidence(&k, &new(&mut rng, None, None)).unwrap().unwrap();
+    let r = db.record_round(&k, &round(4, vec![(id, vec![0x08, 0xab])], 10)).unwrap();
+    assert_eq!(db.proofs_of(&k, id).unwrap()[0].1, vec![0x08, 0xab]);
+    for bad in ["08a", "08AB", "+8ab"] {
+        let (v, enc) = k.seal("evidence_proofs", "proof_enc", super::evidence_rounds::proof_aad_id(id, r), bad);
+        db.conn.execute("UPDATE evidence_proofs SET proof_enc = ?1, key_gen = ?2 WHERE evidence_id = ?3", rusqlite::params![enc, v, id]).unwrap();
+        assert!(db.proofs_of(&k, id).is_err(), "{bad}");
+    }
+    for bad in [r#"{"https://alice.example":"F0010900"}"#, r#"{"https://alice.example":"f001090"}"#, r#"{"https://alice.example":"+f010900"}"#] {
+        let (v, enc) = k.seal("stamp_rounds", "calendars_enc", r, bad);
+        db.conn.execute("UPDATE stamp_rounds SET calendars_enc = ?1, key_gen = ?2 WHERE id = ?3", rusqlite::params![enc, v, r]).unwrap();
+        assert!(db.stamp_round(&k, r).is_err(), "{bad}");
+    }
+}
+
 #[test]
 fn a_failed_round_opens_rows_in_no_other_live_round() {
     let db = Database::open_in_memory().unwrap();

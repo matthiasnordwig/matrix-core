@@ -3,7 +3,7 @@
 //! leaves that were stamped (no second serialisation that could round a number differently); the five nonces as hex,
 //! one per line. Canonical JSON escapes control characters, so a group never contains a line break.
 
-use super::fields::{hex, FieldError, Group, GroupValue, Nonce, Record, Row, NONCE_LEN};
+use super::fields::{hex, unhex_bytes, FieldError, Group, GroupValue, Nonce, Record, Row, NONCE_LEN};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StoredError {
@@ -58,12 +58,7 @@ pub fn read_nonces(text: &str) -> Result<[Nonce; 5], StoredError> {
         return Err(StoredError::Form);
     }
     for (o, l) in out.iter_mut().zip(lines) {
-        if l.len() != 2 * NONCE_LEN {
-            return Err(StoredError::Form);
-        }
-        for (i, b) in o.iter_mut().enumerate() {
-            *b = u8::from_str_radix(l.get(2 * i..2 * i + 2).ok_or(StoredError::Form)?, 16).map_err(|_| StoredError::Form)?;
-        }
+        *o = unhex_bytes(l).and_then(|b| b.try_into().ok()).ok_or(StoredError::Form)?;
     }
     Ok(out)
 }
